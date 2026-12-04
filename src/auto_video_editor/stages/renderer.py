@@ -5,6 +5,13 @@ from typing import Optional
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 from moviepy import (
     AudioFileClip,
     CompositeVideoClip,
