@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional
 
+from ..config import DEFAULT_GEMINI_FALLBACK_CHAIN
 from ..models import (
     DurationPlan,
     EDLClip,
@@ -116,14 +117,51 @@ class Director(ABC):
         duration_plan: DurationPlan,
         title: str,
         subtitle: str,
+        scenic_ratio: Optional[float] = None,
     ) -> EditDecisionList:
         raise NotImplementedError
+
+
+def _pick_with_scenic_ratio(
+    ranked: list[MediaItem],
+    features: dict[str, VisionFeatures],
+    target_count: int,
+    scenic_ratio: Optional[float],
+) -> list[MediaItem]:
+    """Select target_count items honoring requested pure-scenic (face_count == 0) ratio."""
+    if scenic_ratio is None:
+        return ranked[:target_count]
+
+    clamped = min(max(scenic_ratio, 0.0), 1.0)
+    target_scenic = round(target_count * clamped)
+    target_people = target_count - target_scenic
+
+    scenic_pool = [
+        m for m in ranked if features.get(m.media_id, VisionFeatures(media_id=m.media_id)).face_count == 0
+    ]
+    people_pool = [
+        m for m in ranked if features.get(m.media_id, VisionFeatures(media_id=m.media_id)).face_count > 0
+    ]
+
+    picked_scenic = scenic_pool[:target_scenic]
+    picked_people = people_pool[:target_people]
+    picked = picked_scenic + picked_people
+
+    if len(picked) < target_count:
+        picked_ids = {m.media_id for m in picked}
+        for m in ranked:
+            if m.media_id not in picked_ids:
+                picked.append(m)
+                if len(picked) >= target_count:
+                    break
+    return picked[:target_count]
 
 
 class LocalHeuristicDirector(Director):
     """Deterministic offline director using Vision scores and chronological order."""
 
     _MOTIONS: list[MotionType] = ["zoom_in", "pan_right", "zoom_out", "pan_left"]
+    last_model_used: str = "local-heuristic"
 
     def direct(
         self,
@@ -133,6 +171,7 @@ class LocalHeuristicDirector(Director):
         duration_plan: DurationPlan,
         title: str,
         subtitle: str,
+        scenic_ratio: Optional[float] = None,
     ) -> EditDecisionList:
         media_map = {m.media_id: m for m in candidates}
         ranked = sorted(
@@ -140,7 +179,9 @@ class LocalHeuristicDirector(Director):
             key=lambda m: features.get(m.media_id, VisionFeatures(media_id=m.media_id)).overall_score,
             reverse=True,
         )
-        picked = ranked[: duration_plan.target_clip_count]
+        picked = _pick_with_scenic_ratio(
+            ranked, features, duration_plan.target_clip_count, scenic_ratio
+        )
         # Re-order chronologically for natural travel story progression
         picked.sort(key=lambda m: m.captured_at.timestamp() if m.captured_at else 0.0)
 
@@ -192,13 +233,21 @@ class LocalHeuristicDirector(Director):
 
 
 class GeminiDirector(Director):
-    """Multimodal AI Director using Google Gemini Structured Outputs."""
+    """Multimodal AI Director using Google Gemini Structured Outputs with automatic model fallback."""
 
-    def __init__(self, api_key: str, model_name: str = "gemini-2.5-flash") -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str = "gemini-4-hydrogen",
+        fallback_models: Optional[list[str]] = None,
+    ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiDirector.")
         self.api_key = api_key
-        self.model_name = model_name
+        chain = [model_name] + (fallback_models if fallback_models is not None else DEFAULT_GEMINI_FALLBACK_CHAIN)
+        # Deduplicate while preserving priority order (4 > 3.8 > 3.7 > 3.6 > 3.5)
+        self.model_chain: list[str] = list(dict.fromkeys(chain))
+        self.last_model_used: str = ""
 
     def direct(
         self,
@@ -208,6 +257,7 @@ class GeminiDirector(Director):
         duration_plan: DurationPlan,
         title: str,
         subtitle: str,
+        scenic_ratio: Optional[float] = None,
     ) -> EditDecisionList:
         from google import genai
         from google.genai import types
@@ -229,6 +279,7 @@ class GeminiDirector(Director):
                     "orientation": "landscape" if item.is_landscape else "portrait_or_square",
                     "sharpness": feat.sharpness_score,
                     "face_count": feat.face_count,
+                    "is_pure_scenic": feat.face_count == 0,
                     "joy_score": feat.joy_score,
                     "landmarks": feat.landmarks,
                     "labels": feat.labels[:5],
@@ -240,10 +291,23 @@ class GeminiDirector(Director):
             {
                 "music_id": m.music_id,
                 "title": m.title,
+                "category": m.category,
                 "mood_tags": m.mood_tags,
             }
             for m in music_library
         ]
+
+        scenic_instruction = ""
+        if scenic_ratio is not None:
+            clamped = min(max(scenic_ratio, 0.0), 1.0)
+            scenic_pct = int(round(clamped * 100))
+            target_scenic = round(duration_plan.target_clip_count * clamped)
+            target_people = duration_plan.target_clip_count - target_scenic
+            scenic_instruction = (
+                f"\n7. 純風景照比例控制（重要）：使用者指定純風景照（is_pure_scenic=true, face_count=0）"
+                f"比例約為 {scenic_pct}%（約 {target_scenic} 個純風景片段 + 約 {target_people} 個人物/團體片段），"
+                f"請盡量精準符合此比例（若某一類素材數量不足則以現有素材補足）。"
+            )
 
         prompt = f"""
 你是一位專業的旅遊短影音導演。請根據以下候選素材的視覺特徵與縮圖，編排一支精采的直式旅遊精華短片。
@@ -253,8 +317,8 @@ class GeminiDirector(Director):
 2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），依「起 (intro) -> 承 (build) -> 轉 (climax) -> 合 (outro)」敘事節奏排列。
 3. 多樣性原則：優先選擇有微笑人臉、著名地標、構圖豐富的畫面，避免連續出現相同場景。
 4. 短片處理：若選中 type="video" 的素材，請設定合理的 start_sec 與 end_sec（區間長度需 >= 1.0 秒且不超過該影片的 duration_sec）。
-5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍的 music_id。
-6. 標題與字幕：主標題可參考「{title}」（可微調得更有故事感），副標題參考「{subtitle}」。
+5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍與旅遊地點的 music_id（請參考 category 與 mood_tags）。
+6. 標題與字幕：主標題可參考「{title}」（可微調得更有故事感），副標題參考「{subtitle}」。{scenic_instruction}
 
 候選素材清單 (JSON)：
 {json.dumps(asset_summaries, ensure_ascii=False, indent=2)}
@@ -275,15 +339,29 @@ class GeminiDirector(Director):
                     )
                 )
 
-        response = client.models.generate_content(
-            model=self.model_name,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=EditDecisionList,
-                temperature=0.4,
-            ),
-        )
+        last_err: Optional[Exception] = None
+        response = None
+        for candidate_model in self.model_chain:
+            try:
+                print(f"[Director] Trying Gemini model: {candidate_model}")
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=EditDecisionList,
+                        temperature=0.4,
+                    ),
+                )
+                self.last_model_used = candidate_model
+                print(f"[Director] Success with model: {candidate_model}")
+                break
+            except Exception as exc:
+                last_err = exc
+                print(f"[Director] Model {candidate_model} failed ({type(exc).__name__}: {exc}), trying fallback...")
+
+        if response is None:
+            raise RuntimeError(f"All Gemini models failed: {self.model_chain}") from last_err
 
         parsed = response.parsed
         if isinstance(parsed, EditDecisionList):

@@ -48,8 +48,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--gemini-model",
-        default="gemini-2.5-flash",
-        help="Gemini model name for Stage 3 director",
+        default="gemini-4-hydrogen",
+        help="Primary Gemini model name for Stage 3 director (falls back 4 > 3.8 > 3.7 > 3.6 > 3.5)",
+    )
+    parser.add_argument(
+        "--scenic-ratio",
+        type=float,
+        default=None,
+        help="Target ratio (0.0 to 1.0) of pure scenic photos (no faces) in selected clips",
     )
     parser.add_argument(
         "--music-dir",
@@ -66,6 +72,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.scenic_ratio is not None and not (0.0 <= args.scenic_ratio <= 1.0):
+        parser.error("--scenic-ratio must be between 0.0 and 1.0")
+
     PipelineConfig.load_env(args.env_file)
     config = PipelineConfig(
         input_dir=args.input,
@@ -77,6 +86,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         vision_backend=args.vision,
         director_backend=args.director,
         gemini_model=args.gemini_model,
+        scenic_ratio=args.scenic_ratio,
         music_dir=args.music_dir,
         fps=args.fps,
     )

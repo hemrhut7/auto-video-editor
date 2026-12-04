@@ -16,6 +16,15 @@ PACE_AVG_SECONDS: dict[PaceType, float] = {
     "energetic": 1.5,
 }
 
+DEFAULT_GEMINI_FALLBACK_CHAIN: list[str] = [
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+]
+
 DEFAULT_MODULE_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -47,7 +56,8 @@ class PipelineConfig:
     subtitle: str = ""
     vision_backend: Literal["gcp", "local"] = "gcp"
     director_backend: Literal["gemini", "local"] = "gemini"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-4-hydrogen"
+    scenic_ratio: Optional[float] = None
     gemini_api_key: Optional[str] = None
     google_application_credentials: Optional[str] = None
     music_dir: Path = field(default_factory=lambda: DEFAULT_MODULE_ROOT / "assets" / "music")
@@ -71,8 +81,10 @@ class PipelineConfig:
         if not self.gemini_api_key:
             self.gemini_api_key = os.getenv("GEMINI_API_KEY")
         env_model = os.getenv("GEMINI_MODEL")
-        if env_model and self.gemini_model == "gemini-2.5-flash":
-            self.gemini_model = env_model
+        if env_model and self.gemini_model == "gemini-4-hydrogen":
+            # Only override default if user didn't explicitly pass a newer model via CLI
+            if not env_model.startswith("gemini-2.5"):
+                self.gemini_model = env_model
         if not self.google_application_credentials:
             creds = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
             if creds:

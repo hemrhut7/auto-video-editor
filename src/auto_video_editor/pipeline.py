@@ -75,6 +75,7 @@ def run_pipeline(
         duration_plan=duration_plan,
         title=config.title,
         subtitle=config.subtitle,
+        scenic_ratio=config.scenic_ratio,
     )
 
     # Stage 4: Audio climax & beat snapping
@@ -119,6 +120,8 @@ def run_pipeline(
         bgm_start_sec=audio_plan.bgm_start_sec if audio_plan else 0.0,
         vision_backend=config.vision_backend,
         director_backend=config.director_backend,
+        director_model_used=getattr(director, "last_model_used", config.gemini_model),
+        scenic_ratio_requested=config.scenic_ratio,
         featured_landmarks=featured_landmarks,
     )
     report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")

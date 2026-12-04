@@ -56,6 +56,7 @@ class MusicTrack(BaseModel):
     music_id: str
     title: str
     artist: str = ""
+    category: str = ""
     filename: str
     file_path: Optional[Path] = None
     mood_tags: list[str] = Field(default_factory=list)
@@ -124,4 +125,6 @@ class PipelineReport(BaseModel):
     bgm_start_sec: float
     vision_backend: str
     director_backend: str
+    director_model_used: str = ""
+    scenic_ratio_requested: Optional[float] = None
     featured_landmarks: list[str] = Field(default_factory=list)

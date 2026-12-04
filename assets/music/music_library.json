@@ -1,38 +1,299 @@
 [
   {
-    "music_id": "bgm_12_mornings",
-    "title": "12 Mornings",
-    "artist": "Jason Shaw",
-    "filename": "Jason_Shaw_-_12_MORNINGS.mp3",
-    "mood_tags": ["upbeat", "morning", "adventure", "roadtrip", "bright"],
-    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
-    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_12_MORNINGS.mp3"
+    "music_id": "bgm_bamboo_shadow_waltz",
+    "title": "Bamboo Shadow Waltz",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "japanese",
+    "filename": "japanese/bamboo-shadow-waltz.mp3",
+    "mood_tags": [
+      "japanese",
+      "zen",
+      "kyoto",
+      "temple",
+      "bamboo",
+      "peaceful"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
   },
   {
-    "music_id": "bgm_mountain_sun",
-    "title": "Mountain Sun",
-    "artist": "Jason Shaw",
-    "filename": "Jason_Shaw_-_MOUNTAIN_SUN.mp3",
-    "mood_tags": ["scenic", "nature", "warm", "acoustic", "inspiring"],
-    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
-    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_MOUNTAIN_SUN.mp3"
+    "music_id": "bgm_bells_before_sunrise",
+    "title": "Bells Before Sunrise",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "japanese",
+    "filename": "japanese/bells-before-sunrise.mp3",
+    "mood_tags": [
+      "japanese",
+      "zen",
+      "kyoto",
+      "temple",
+      "bamboo",
+      "peaceful"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
   },
   {
-    "music_id": "bgm_lazy_day",
-    "title": "Lazy Day",
-    "artist": "Jason Shaw",
-    "filename": "Jason_Shaw_-_LAZY_DAY.mp3",
-    "mood_tags": ["chill", "relaxed", "stroll", "cafe", "sunset"],
-    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
-    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_LAZY_DAY.mp3"
+    "music_id": "bgm_lanterns_in_slow_motion",
+    "title": "Lanterns in Slow Motion",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "japanese",
+    "filename": "japanese/lanterns-in-slow-motion.mp3",
+    "mood_tags": [
+      "japanese",
+      "zen",
+      "kyoto",
+      "temple",
+      "bamboo",
+      "peaceful"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
   },
   {
-    "music_id": "bgm_snappy",
-    "title": "Snappy",
-    "artist": "Jason Shaw",
-    "filename": "Jason_Shaw_-_SNAPPY.mp3",
-    "mood_tags": ["energetic", "lively", "fast", "fun", "food"],
-    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
-    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_SNAPPY.mp3"
+    "music_id": "bgm_dusk_between_stoops",
+    "title": "Dusk Between Stoops",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "chillhop_vlog",
+    "filename": "chillhop_vlog/dusk-between-stoops.mp3",
+    "mood_tags": [
+      "vlog",
+      "upbeat",
+      "sunny",
+      "walk",
+      "modern",
+      "cozy"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_dust_on_the_morning_keys",
+    "title": "Dust on the Morning Keys",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "chillhop_vlog",
+    "filename": "chillhop_vlog/dust-on-the-morning-keys.mp3",
+    "mood_tags": [
+      "vlog",
+      "upbeat",
+      "sunny",
+      "walk",
+      "modern",
+      "cozy"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_glow_on_the_overpass",
+    "title": "Glow on the Overpass",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "chillhop_vlog",
+    "filename": "chillhop_vlog/glow-on-the-overpass.mp3",
+    "mood_tags": [
+      "vlog",
+      "upbeat",
+      "sunny",
+      "walk",
+      "modern",
+      "cozy"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_ashes_in_the_coffee_cup",
+    "title": "Ashes in the Coffee Cup",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "city_jazz",
+    "filename": "city_jazz/ashes-in-the-coffee-cup.mp3",
+    "mood_tags": [
+      "city",
+      "cafe",
+      "tokyo",
+      "lounge",
+      "stylish",
+      "jazz"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_breezy_afternoon_terrace",
+    "title": "Breezy Afternoon Terrace",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "city_jazz",
+    "filename": "city_jazz/breezy-afternoon-terrace.mp3",
+    "mood_tags": [
+      "city",
+      "cafe",
+      "tokyo",
+      "lounge",
+      "stylish",
+      "jazz"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_candlelit_at_70_bpm",
+    "title": "Candlelit at 70 BPM",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "city_jazz",
+    "filename": "city_jazz/candlelit-at-70-bpm.mp3",
+    "mood_tags": [
+      "city",
+      "cafe",
+      "tokyo",
+      "lounge",
+      "stylish",
+      "jazz"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_basement_groove_86",
+    "title": "Basement Groove 86",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "funk_groove",
+    "filename": "funk_groove/basement-groove-86.mp3",
+    "mood_tags": [
+      "energetic",
+      "groove",
+      "fun",
+      "roadtrip",
+      "retro_modern"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_block_party_slow_jam",
+    "title": "Block Party Slow Jam",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "funk_groove",
+    "filename": "funk_groove/block-party-slow-jam.mp3",
+    "mood_tags": [
+      "energetic",
+      "groove",
+      "fun",
+      "roadtrip",
+      "retro_modern"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_burnt_sunset_groove",
+    "title": "Burnt Sunset Groove",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "funk_groove",
+    "filename": "funk_groove/burnt-sunset-groove.mp3",
+    "mood_tags": [
+      "energetic",
+      "groove",
+      "fun",
+      "roadtrip",
+      "retro_modern"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_3_am_echoes",
+    "title": "3 AM Echoes",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "late_night",
+    "filename": "late_night/3-am-echoes.mp3",
+    "mood_tags": [
+      "night",
+      "neon",
+      "tokyo_night",
+      "emotional",
+      "cinematic"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_antenna_after_midnight",
+    "title": "Antenna After Midnight",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "late_night",
+    "filename": "late_night/antenna-after-midnight.mp3",
+    "mood_tags": [
+      "night",
+      "neon",
+      "tokyo_night",
+      "emotional",
+      "cinematic"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_blinds_and_headlights",
+    "title": "Blinds and Headlights",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "late_night",
+    "filename": "late_night/blinds-and-headlights.mp3",
+    "mood_tags": [
+      "night",
+      "neon",
+      "tokyo_night",
+      "emotional",
+      "cinematic"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_a_taste_of_spring",
+    "title": "A Taste of Spring",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "scenic_ambient",
+    "filename": "scenic_ambient/a-taste-of-spring.mp3",
+    "mood_tags": [
+      "scenic",
+      "nature",
+      "spring",
+      "ocean",
+      "dreamy"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_after_school_rain",
+    "title": "After School Rain",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "scenic_ambient",
+    "filename": "scenic_ambient/after-school-rain.mp3",
+    "mood_tags": [
+      "scenic",
+      "nature",
+      "spring",
+      "ocean",
+      "dreamy"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+  },
+  {
+    "music_id": "bgm_amber_sidewalks",
+    "title": "Amber Sidewalks",
+    "artist": "Open Lo-Fi (CC0)",
+    "category": "scenic_ambient",
+    "filename": "scenic_ambient/amber-sidewalks.mp3",
+    "mood_tags": [
+      "scenic",
+      "nature",
+      "spring",
+      "ocean",
+      "dreamy"
+    ],
+    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
+    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
   }
 ]
