@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-video-editor"
+version = "0.1.0"
+description = "Automated travel highlight video editing pipeline (Stage 1-5) with duration-driven asset selection, Cloud Vision, Gemini AI director, librosa beat-snapping, and MoviePy vertical rendering."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-cloud-vision>=3.7.0",
+    "google-genai>=1.0.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "Pillow>=10.0.0",
+    "ImageHash>=4.3.1",
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+    "librosa>=0.10.1",
+    "soundfile>=0.12.1",
+    "moviepy>=2.0.0",
+    "imageio-ffmpeg>=0.5.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+auto-video-editor = "auto_video_editor.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

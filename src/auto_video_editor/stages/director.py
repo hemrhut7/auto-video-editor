@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import json
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Optional
+
+from ..models import (
+    DurationPlan,
+    EDLClip,
+    EditDecisionList,
+    MediaItem,
+    MotionType,
+    MusicTrack,
+    NarrativeRole,
+    VisionFeatures,
+)
+
+
+def load_music_library(music_dir: Path) -> list[MusicTrack]:
+    """Load music_library.json and resolve absolute MP3 paths."""
+    lib_file = music_dir / "music_library.json"
+    if not lib_file.exists():
+        return []
+    raw = json.loads(lib_file.read_text(encoding="utf-8"))
+    tracks: list[MusicTrack] = []
+    for entry in raw:
+        track = MusicTrack(**entry)
+        candidate_path = music_dir / track.filename
+        if candidate_path.exists():
+            track.file_path = candidate_path.resolve()
+            tracks.append(track)
+    return tracks
+
+
+def _sanitize_edl(
+    edl: EditDecisionList,
+    media_map: dict[str, MediaItem],
+    features_map: dict[str, VisionFeatures],
+    music_library: list[MusicTrack],
+    duration_plan: DurationPlan,
+) -> EditDecisionList:
+    """Validate and normalize EDL clips against actual media items and target duration."""
+    valid_music_ids = {m.music_id for m in music_library}
+    if edl.music_id not in valid_music_ids and music_library:
+        edl.music_id = music_library[0].music_id
+
+    sanitized_clips: list[EDLClip] = []
+    seen_ids: set[str] = set()
+    for clip in edl.clips:
+        item = media_map.get(clip.media_id)
+        if item is None or clip.media_id in seen_ids:
+            continue
+        seen_ids.add(clip.media_id)
+        clip.media_type = item.media_type
+        if item.media_type == "video":
+            max_dur = max(1.0, item.duration_sec)
+            start = max(0.0, min(clip.start_sec, max(0.0, max_dur - 1.0)))
+            end = min(max_dur, max(start + 1.0, clip.end_sec if clip.end_sec > start else start + clip.duration_sec))
+            clip.start_sec = round(start, 3)
+            clip.end_sec = round(end, 3)
+            clip.duration_sec = round(max(1.0, end - start), 3)
+        else:
+            clip.start_sec = 0.0
+            clip.end_sec = 0.0
+            clip.duration_sec = round(max(1.0, min(clip.duration_sec, 6.0)), 3)
+
+        if not clip.landmark_label:
+            feat = features_map.get(item.media_id)
+            if feat and feat.landmarks:
+                clip.landmark_label = feat.landmarks[0]
+        sanitized_clips.append(clip)
+
+    if not sanitized_clips:
+        # Fallback if model returned no valid media_ids
+        fallback_items = list(media_map.values())[: duration_plan.target_clip_count]
+        for idx, item in enumerate(fallback_items):
+            sanitized_clips.append(
+                EDLClip(
+                    media_id=item.media_id,
+                    media_type=item.media_type,
+                    start_sec=0.0,
+                    end_sec=min(item.duration_sec, duration_plan.avg_clip_sec) if item.media_type == "video" else 0.0,
+                    duration_sec=duration_plan.avg_clip_sec,
+                    motion="zoom_in" if idx % 2 == 0 else "zoom_out",
+                )
+            )
+
+    # Rescale durations proportionally to match target_duration_sec
+    total = sum(c.duration_sec for c in sanitized_clips)
+    target = duration_plan.target_duration_sec
+    if total > 0:
+        scale = target / total
+        for c in sanitized_clips:
+            c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
+            if c.media_type == "video":
+                item = media_map[c.media_id]
+                c.end_sec = round(min(item.duration_sec, c.start_sec + c.duration_sec), 3)
+
+    edl.clips = sanitized_clips
+    edl.target_duration_sec = target
+    if not edl.credits:
+        edl.credits = sorted({m.uploader for m in media_map.values() if m.uploader})
+    return edl
+
+
+class Director(ABC):
+    """Abstract base class for Stage 3 EDL generation."""
+
+    @abstractmethod
+    def direct(
+        self,
+        candidates: list[MediaItem],
+        features: dict[str, VisionFeatures],
+        music_library: list[MusicTrack],
+        duration_plan: DurationPlan,
+        title: str,
+        subtitle: str,
+    ) -> EditDecisionList:
+        raise NotImplementedError
+
+
+class LocalHeuristicDirector(Director):
+    """Deterministic offline director using Vision scores and chronological order."""
+
+    _MOTIONS: list[MotionType] = ["zoom_in", "pan_right", "zoom_out", "pan_left"]
+
+    def direct(
+        self,
+        candidates: list[MediaItem],
+        features: dict[str, VisionFeatures],
+        music_library: list[MusicTrack],
+        duration_plan: DurationPlan,
+        title: str,
+        subtitle: str,
+    ) -> EditDecisionList:
+        media_map = {m.media_id: m for m in candidates}
+        ranked = sorted(
+            candidates,
+            key=lambda m: features.get(m.media_id, VisionFeatures(media_id=m.media_id)).overall_score,
+            reverse=True,
+        )
+        picked = ranked[: duration_plan.target_clip_count]
+        # Re-order chronologically for natural travel story progression
+        picked.sort(key=lambda m: m.captured_at.timestamp() if m.captured_at else 0.0)
+
+        n = len(picked)
+        per_clip = duration_plan.target_duration_sec / max(n, 1)
+        clips: list[EDLClip] = []
+        for idx, item in enumerate(picked):
+            if idx == 0:
+                role: NarrativeRole = "intro"
+            elif idx == n - 1:
+                role = "outro"
+            elif idx >= n // 2:
+                role = "climax"
+            else:
+                role = "build"
+
+            feat = features.get(item.media_id)
+            landmark = feat.landmarks[0] if feat and feat.landmarks else None
+            start_sec = 0.0
+            end_sec = 0.0
+            if item.media_type == "video":
+                clip_len = min(item.duration_sec, max(1.0, per_clip))
+                start_sec = max(0.0, (item.duration_sec - clip_len) / 2.0)
+                end_sec = start_sec + clip_len
+
+            clips.append(
+                EDLClip(
+                    media_id=item.media_id,
+                    media_type=item.media_type,
+                    start_sec=round(start_sec, 3),
+                    end_sec=round(end_sec, 3),
+                    duration_sec=round(per_clip, 3),
+                    motion=self._MOTIONS[idx % len(self._MOTIONS)],
+                    landmark_label=landmark,
+                    narrative_role=role,
+                )
+            )
+
+        music_id = music_library[0].music_id if music_library else "none"
+        edl = EditDecisionList(
+            title=title,
+            subtitle=subtitle,
+            music_id=music_id,
+            target_duration_sec=duration_plan.target_duration_sec,
+            clips=clips,
+            credits=sorted({m.uploader for m in candidates if m.uploader}),
+        )
+        return _sanitize_edl(edl, media_map, features, music_library, duration_plan)
+
+
+class GeminiDirector(Director):
+    """Multimodal AI Director using Google Gemini Structured Outputs."""
+
+    def __init__(self, api_key: str, model_name: str = "gemini-2.5-flash") -> None:
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is required for GeminiDirector.")
+        self.api_key = api_key
+        self.model_name = model_name
+
+    def direct(
+        self,
+        candidates: list[MediaItem],
+        features: dict[str, VisionFeatures],
+        music_library: list[MusicTrack],
+        duration_plan: DurationPlan,
+        title: str,
+        subtitle: str,
+    ) -> EditDecisionList:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=self.api_key)
+        media_map = {m.media_id: m for m in candidates}
+
+        asset_summaries = []
+        contents: list[object] = []
+
+        for item in candidates:
+            feat = features.get(item.media_id, VisionFeatures(media_id=item.media_id))
+            asset_summaries.append(
+                {
+                    "media_id": item.media_id,
+                    "type": item.media_type,
+                    "captured_at": item.captured_at.isoformat() if item.captured_at else None,
+                    "duration_sec": round(item.duration_sec, 2),
+                    "orientation": "landscape" if item.is_landscape else "portrait_or_square",
+                    "sharpness": feat.sharpness_score,
+                    "face_count": feat.face_count,
+                    "joy_score": feat.joy_score,
+                    "landmarks": feat.landmarks,
+                    "labels": feat.labels[:5],
+                    "uploader": item.uploader,
+                }
+            )
+
+        music_summaries = [
+            {
+                "music_id": m.music_id,
+                "title": m.title,
+                "mood_tags": m.mood_tags,
+            }
+            for m in music_library
+        ]
+
+        prompt = f"""
+你是一位專業的旅遊短影音導演。請根據以下候選素材的視覺特徵與縮圖，編排一支精采的直式旅遊精華短片。
+
+任務要求：
+1. 目標總長度：{duration_plan.target_duration_sec} 秒（請讓所有 clips 的 duration_sec 總和盡量等於 {duration_plan.target_duration_sec} 秒）。
+2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），依「起 (intro) -> 承 (build) -> 轉 (climax) -> 合 (outro)」敘事節奏排列。
+3. 多樣性原則：優先選擇有微笑人臉、著名地標、構圖豐富的畫面，避免連續出現相同場景。
+4. 短片處理：若選中 type="video" 的素材，請設定合理的 start_sec 與 end_sec（區間長度需 >= 1.0 秒且不超過該影片的 duration_sec）。
+5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍的 music_id。
+6. 標題與字幕：主標題可參考「{title}」（可微調得更有故事感），副標題參考「{subtitle}」。
+
+候選素材清單 (JSON)：
+{json.dumps(asset_summaries, ensure_ascii=False, indent=2)}
+
+可選音樂庫 (JSON)：
+{json.dumps(music_summaries, ensure_ascii=False, indent=2)}
+""".strip()
+
+        contents.append(prompt)
+        for item in candidates:
+            thumb_path = item.thumbnail_path or item.file_path
+            if thumb_path.exists():
+                contents.append(f"Asset media_id={item.media_id} ({item.media_type}):")
+                contents.append(
+                    types.Part.from_bytes(
+                        data=thumb_path.read_bytes(),
+                        mime_type="image/jpeg",
+                    )
+                )
+
+        response = client.models.generate_content(
+            model=self.model_name,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=EditDecisionList,
+                temperature=0.4,
+            ),
+        )
+
+        parsed = response.parsed
+        if isinstance(parsed, EditDecisionList):
+            edl = parsed
+        else:
+            edl = EditDecisionList.model_validate_json(response.text)
+
+        return _sanitize_edl(edl, media_map, features, music_library, duration_plan)

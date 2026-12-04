@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+MediaType = Literal["photo", "video"]
+PaceType = Literal["relaxed", "balanced", "energetic"]
+MotionType = Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "static"]
+NarrativeRole = Literal["intro", "build", "climax", "outro"]
+
+
+class MediaItem(BaseModel):
+    """Represents a raw local or remote media asset (photo or video clip)."""
+
+    media_id: str
+    file_path: Path
+    media_type: MediaType
+    width: int
+    height: int
+    duration_sec: float = 0.0
+    captured_at: Optional[datetime] = None
+    uploader: str = "Traveler"
+    thumbnail_path: Optional[Path] = None
+
+    @property
+    def aspect_ratio(self) -> float:
+        return self.width / max(self.height, 1)
+
+    @property
+    def is_landscape(self) -> bool:
+        return self.aspect_ratio > 1.15
+
+
+class VisionFeatures(BaseModel):
+    """Visual analysis metadata produced by Stage 2."""
+
+    media_id: str
+    phash: str = ""
+    sharpness_score: float = 0.0
+    face_count: int = 0
+    joy_score: float = 0.0
+    focal_x: float = 0.5
+    focal_y: float = 0.5
+    landmarks: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    overall_score: float = 0.0
+
+
+class MusicTrack(BaseModel):
+    """Metadata for an available BGM track."""
+
+    music_id: str
+    title: str
+    artist: str = ""
+    filename: str
+    file_path: Optional[Path] = None
+    mood_tags: list[str] = Field(default_factory=list)
+    license_note: str = ""
+    source_url: str = ""
+
+
+class DurationPlan(BaseModel):
+    """Target clip count and candidate pool sizing derived from desired duration."""
+
+    target_duration_sec: float
+    pace: PaceType
+    avg_clip_sec: float
+    target_clip_count: int
+    min_clips: int
+    max_clips: int
+    candidate_pool_size: int
+
+
+class EDLClip(BaseModel):
+    """Single segment in the Edit Decision List."""
+
+    media_id: str
+    media_type: MediaType = "photo"
+    start_sec: float = 0.0
+    end_sec: float = 0.0
+    duration_sec: float = 2.2
+    motion: MotionType = "zoom_in"
+    landmark_label: Optional[str] = None
+    narrative_role: NarrativeRole = "build"
+
+
+class EditDecisionList(BaseModel):
+    """Structured director output consumed by audio beat-snapping and rendering."""
+
+    title: str
+    subtitle: str = ""
+    music_id: str
+    target_duration_sec: float
+    clips: list[EDLClip]
+    credits: list[str] = Field(default_factory=list)
+
+
+class AudioPlan(BaseModel):
+    """Audio trimming and beat-snapping result from Stage 4."""
+
+    music_id: str
+    music_path: Path
+    bgm_start_sec: float
+    target_duration_sec: float
+    beat_times: list[float] = Field(default_factory=list)
+    snapped_durations: list[float] = Field(default_factory=list)
+
+
+class PipelineReport(BaseModel):
+    """Summary report written alongside the rendered highlight video."""
+
+    output_video_path: Path
+    edl_path: Path
+    target_duration_sec: float
+    actual_duration_sec: float
+    total_raw_media: int
+    deduplicated_candidates: int
+    selected_clip_count: int
+    music_used: str
+    bgm_start_sec: float
+    vision_backend: str
+    director_backend: str
+    featured_landmarks: list[str] = Field(default_factory=list)

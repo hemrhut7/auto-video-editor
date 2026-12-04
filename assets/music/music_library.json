@@ -1,0 +1,38 @@
+[
+  {
+    "music_id": "bgm_12_mornings",
+    "title": "12 Mornings",
+    "artist": "Jason Shaw",
+    "filename": "Jason_Shaw_-_12_MORNINGS.mp3",
+    "mood_tags": ["upbeat", "morning", "adventure", "roadtrip", "bright"],
+    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
+    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_12_MORNINGS.mp3"
+  },
+  {
+    "music_id": "bgm_mountain_sun",
+    "title": "Mountain Sun",
+    "artist": "Jason Shaw",
+    "filename": "Jason_Shaw_-_MOUNTAIN_SUN.mp3",
+    "mood_tags": ["scenic", "nature", "warm", "acoustic", "inspiring"],
+    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
+    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_MOUNTAIN_SUN.mp3"
+  },
+  {
+    "music_id": "bgm_lazy_day",
+    "title": "Lazy Day",
+    "artist": "Jason Shaw",
+    "filename": "Jason_Shaw_-_LAZY_DAY.mp3",
+    "mood_tags": ["chill", "relaxed", "stroll", "cafe", "sunset"],
+    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
+    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_LAZY_DAY.mp3"
+  },
+  {
+    "music_id": "bgm_snappy",
+    "title": "Snappy",
+    "artist": "Jason Shaw",
+    "filename": "Jason_Shaw_-_SNAPPY.mp3",
+    "mood_tags": ["energetic", "lively", "fast", "fun", "food"],
+    "license_note": "Music by Jason Shaw (audionautix.com) - CC BY 3.0 US",
+    "source_url": "https://archive.org/download/Audionautix_Acoustic-9870/Jason_Shaw_-_SNAPPY.mp3"
+  }
+]

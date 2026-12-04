@@ -1,4 +1,16 @@
 .venv/
 __pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
 .env
-
+.env.local
+credentials/
+output/
+workspace_tmp/
+samples/
+*.mp4
+*.mov
