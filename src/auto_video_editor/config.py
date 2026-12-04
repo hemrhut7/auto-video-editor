@@ -18,9 +18,7 @@ PACE_AVG_SECONDS: dict[PaceType, float] = {
 
 DEFAULT_GEMINI_FALLBACK_CHAIN: list[str] = [
     "gemini-4-hydrogen",
-    "gemini-4-neon",
     "gemini-3.8-flash",
-    "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
 ]
