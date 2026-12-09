@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 from .config import PipelineConfig
-from .duration import plan_duration
+from .duration import plan_duration, resolve_auto_duration
 from .models import AudioPlan, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
 from .stages.director import GeminiDirector, LocalHeuristicDirector, load_music_library
@@ -27,14 +27,55 @@ def run_pipeline(
     source = media_source or LocalFolderSource(config.input_dir)
     raw_items = source.load_media(config.workspace_tmp_dir)
     if not raw_items:
+        if config.target_duration_sec is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            report_path = config.output_dir / f"report_deferred_{timestamp}.json"
+            report = PipelineReport(
+                status="deferred",
+                defer_reason=f"No media found in {config.input_dir} (0 < {config.min_assets_30s}); deferred to next trigger.",
+                total_raw_media=0,
+                deduplicated_candidates=0,
+                required_min_assets=config.min_assets_30s,
+                vision_backend=config.vision_backend,
+                director_backend=config.director_backend,
+            )
+            report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+            return report
         raise RuntimeError(f"No supported photos or videos found in: {config.input_dir}")
 
     # Stage 2a: Pre-filter deduplication & blur removal
     deduped, precomputed = deduplicate_and_filter(raw_items, min_keep=min(3, len(raw_items)))
 
+    # Resolve target duration (auto: 30s / 60s / 90s or defer if below threshold)
+    target_duration = config.target_duration_sec
+    if target_duration is None:
+        target_duration = resolve_auto_duration(
+            available_count=len(deduped),
+            min_assets_30s=config.min_assets_30s,
+            min_assets_60s=config.min_assets_60s,
+            min_assets_90s=config.min_assets_90s,
+        )
+        if target_duration is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            report_path = config.output_dir / f"report_deferred_{timestamp}.json"
+            report = PipelineReport(
+                status="deferred",
+                defer_reason=(
+                    f"Insufficient deduplicated assets ({len(deduped)} < {config.min_assets_30s}); "
+                    "deferred to next trigger."
+                ),
+                total_raw_media=len(raw_items),
+                deduplicated_candidates=len(deduped),
+                required_min_assets=config.min_assets_30s,
+                vision_backend=config.vision_backend,
+                director_backend=config.director_backend,
+            )
+            report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+            return report
+
     # Duration-driven candidate pool sizing
     duration_plan = plan_duration(
-        target_duration_sec=config.target_duration_sec,
+        target_duration_sec=target_duration,
         available_count=len(deduped),
         pace=config.pace,
     )
@@ -109,12 +150,14 @@ def run_pipeline(
         {c.landmark_label for c in edl.clips if c.landmark_label}
     )
     report = PipelineReport(
+        status="rendered",
         output_video_path=video_path.resolve(),
         edl_path=edl_path.resolve(),
-        target_duration_sec=config.target_duration_sec,
+        target_duration_sec=target_duration,
         actual_duration_sec=round(actual_duration, 3),
         total_raw_media=len(raw_items),
         deduplicated_candidates=len(deduped),
+        required_min_assets=config.min_assets_30s,
         selected_clip_count=len(edl.clips),
         music_used=selected_track.title if selected_track else "none",
         bgm_start_sec=audio_plan.bgm_start_sec if audio_plan else 0.0,

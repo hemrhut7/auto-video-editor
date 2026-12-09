@@ -22,9 +22,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--duration",
-        type=float,
-        default=30.0,
-        help="Target highlight video duration in seconds (controls how many assets are selected)",
+        default="auto",
+        help="Target duration in seconds or 'auto' (default: auto -> <15 defer, 15-29: 30s, 30-49: 60s, >=50: 90s)",
+    )
+    parser.add_argument(
+        "--min-assets-30s",
+        type=int,
+        default=15,
+        help="Minimum deduplicated assets required for 30s video in auto mode (below this defers)",
+    )
+    parser.add_argument(
+        "--min-assets-60s",
+        type=int,
+        default=30,
+        help="Minimum deduplicated assets required for 60s video in auto mode",
+    )
+    parser.add_argument(
+        "--min-assets-90s",
+        type=int,
+        default=50,
+        help="Minimum deduplicated assets required for 90s video in auto mode",
     )
     parser.add_argument(
         "--pace",
@@ -75,11 +92,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.scenic_ratio is not None and not (0.0 <= args.scenic_ratio <= 1.0):
         parser.error("--scenic-ratio must be between 0.0 and 1.0")
 
+    raw_duration = str(args.duration).strip().lower()
+    if raw_duration == "auto":
+        target_duration_sec: Optional[float] = None
+    else:
+        try:
+            target_duration_sec = float(raw_duration)
+        except ValueError:
+            parser.error("--duration must be 'auto' or a positive number of seconds")
+        if target_duration_sec <= 0:
+            parser.error("--duration must be greater than 0")
+
     PipelineConfig.load_env(args.env_file)
     config = PipelineConfig(
         input_dir=args.input,
         output_dir=args.output,
-        target_duration_sec=args.duration,
+        target_duration_sec=target_duration_sec,
+        min_assets_30s=args.min_assets_30s,
+        min_assets_60s=args.min_assets_60s,
+        min_assets_90s=args.min_assets_90s,
         pace=args.pace,
         title=args.title,
         subtitle=args.subtitle,
@@ -92,6 +123,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     report = run_pipeline(config)
+    if report.status == "deferred":
+        print(f"[DEFERRED] {report.defer_reason}")
+        print(
+            f"           Raw: {report.total_raw_media}, Deduplicated: {report.deduplicated_candidates}, "
+            f"Required: >= {report.required_min_assets}"
+        )
+        return 0
+
     print(f"[OK] Video rendered: {report.output_video_path}")
     print(f"     Duration: {report.actual_duration_sec}s (target: {report.target_duration_sec}s)")
     print(f"     Clips: {report.selected_clip_count} selected from {report.total_raw_media} raw files")

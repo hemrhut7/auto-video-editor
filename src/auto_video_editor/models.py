@@ -11,6 +11,7 @@ MediaType = Literal["photo", "video"]
 PaceType = Literal["relaxed", "balanced", "energetic"]
 MotionType = Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "static"]
 NarrativeRole = Literal["intro", "build", "climax", "outro"]
+PipelineStatus = Literal["rendered", "deferred"]
 
 
 class MediaItem(BaseModel):
@@ -112,19 +113,22 @@ class AudioPlan(BaseModel):
 
 
 class PipelineReport(BaseModel):
-    """Summary report written alongside the rendered highlight video."""
+    """Summary report written alongside the rendered highlight video (or deferral notice)."""
 
-    output_video_path: Path
-    edl_path: Path
-    target_duration_sec: float
-    actual_duration_sec: float
-    total_raw_media: int
-    deduplicated_candidates: int
-    selected_clip_count: int
-    music_used: str
-    bgm_start_sec: float
-    vision_backend: str
-    director_backend: str
+    status: PipelineStatus = "rendered"
+    defer_reason: str = ""
+    output_video_path: Optional[Path] = None
+    edl_path: Optional[Path] = None
+    target_duration_sec: float = 0.0
+    actual_duration_sec: float = 0.0
+    total_raw_media: int = 0
+    deduplicated_candidates: int = 0
+    required_min_assets: int = 15
+    selected_clip_count: int = 0
+    music_used: str = "none"
+    bgm_start_sec: float = 0.0
+    vision_backend: str = ""
+    director_backend: str = ""
     director_model_used: str = ""
     scenic_ratio_requested: Optional[float] = None
     featured_landmarks: list[str] = Field(default_factory=list)
