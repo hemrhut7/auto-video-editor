@@ -153,52 +153,200 @@
     "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
   },
   {
-    "music_id": "bgm_basement_groove_86",
-    "title": "Basement Groove 86",
-    "artist": "Open Lo-Fi (CC0)",
-    "category": "funk_groove",
-    "filename": "funk_groove/basement-groove-86.mp3",
+    "music_id": "bgm_adventures_a_himitsu",
+    "title": "Adventures",
+    "artist": "A Himitsu",
+    "category": "upbeat_vlog",
+    "filename": "upbeat_vlog/adventures-by-a-himitsu.mp3",
     "mood_tags": [
+      "upbeat",
+      "adventure",
+      "vlog",
       "energetic",
-      "groove",
-      "fun",
       "roadtrip",
-      "retro_modern"
+      "bright"
     ],
-    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
-    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+    "license_note": "Royalty-free / Creative Commons (A Himitsu - Adventures)",
+    "source_url": ""
   },
   {
-    "music_id": "bgm_block_party_slow_jam",
-    "title": "Block Party Slow Jam",
-    "artist": "Open Lo-Fi (CC0)",
-    "category": "funk_groove",
-    "filename": "funk_groove/block-party-slow-jam.mp3",
+    "music_id": "bgm_blue_skies",
+    "title": "Blue Skies",
+    "artist": "Silent Partner",
+    "category": "upbeat_vlog",
+    "filename": "upbeat_vlog/Blue Skies - Silent Partner.mp3",
     "mood_tags": [
-      "energetic",
-      "groove",
-      "fun",
-      "roadtrip",
-      "retro_modern"
+      "sunny",
+      "cheerful",
+      "vlog",
+      "morning",
+      "feel_good"
     ],
-    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
-    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+    "license_note": "YouTube Audio Library (Silent Partner)",
+    "source_url": ""
   },
   {
-    "music_id": "bgm_burnt_sunset_groove",
-    "title": "Burnt Sunset Groove",
-    "artist": "Open Lo-Fi (CC0)",
-    "category": "funk_groove",
-    "filename": "funk_groove/burnt-sunset-groove.mp3",
+    "music_id": "bgm_declan_dp_island",
+    "title": "Island",
+    "artist": "Declan DP",
+    "category": "tropical_vlog",
+    "filename": "tropical_vlog/Declan DP - Island.mp3",
     "mood_tags": [
-      "energetic",
-      "groove",
-      "fun",
-      "roadtrip",
-      "retro_modern"
+      "tropical",
+      "summer",
+      "ocean",
+      "vlog",
+      "upbeat",
+      "travel"
     ],
-    "license_note": "CC0 1.0 Universal (Public Domain) - github.com/btahir/open-lofi",
-    "source_url": "https://github.com/btahir/open-lofi/releases/latest/download/openlofi.zip"
+    "license_note": "Creative Commons / Royalty-free (Declan DP)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_declan_dp_lagoon",
+    "title": "Lagoon",
+    "artist": "Declan DP",
+    "category": "tropical_vlog",
+    "filename": "tropical_vlog/Declan DP - Lagoon.mp3",
+    "mood_tags": [
+      "tropical",
+      "chill",
+      "ocean",
+      "scenic",
+      "resort"
+    ],
+    "license_note": "Creative Commons / Royalty-free (Declan DP)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_declan_dp_poolside",
+    "title": "Poolside",
+    "artist": "Declan DP",
+    "category": "tropical_vlog",
+    "filename": "tropical_vlog/Declan DP - Poolside.mp3",
+    "mood_tags": [
+      "summer",
+      "relaxed",
+      "sunny",
+      "vlog",
+      "modern"
+    ],
+    "license_note": "Creative Commons / Royalty-free (Declan DP)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_declan_dp_wanderlust",
+    "title": "Wanderlust",
+    "artist": "Declan DP",
+    "category": "upbeat_vlog",
+    "filename": "upbeat_vlog/Declan DP - Wanderlust.mp3",
+    "mood_tags": [
+      "travel",
+      "adventure",
+      "uplifting",
+      "vlog",
+      "montage"
+    ],
+    "license_note": "Creative Commons / Royalty-free (Declan DP)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_get_outside",
+    "title": "Get Outside!",
+    "artist": "Jason Farnham",
+    "category": "upbeat_vlog",
+    "filename": "upbeat_vlog/Get Outside! - Jason Farnham.mp3",
+    "mood_tags": [
+      "upbeat",
+      "fun",
+      "outdoor",
+      "energetic",
+      "happy"
+    ],
+    "license_note": "YouTube Audio Library (Jason Farnham)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_happy_life_fredji",
+    "title": "Happy Life",
+    "artist": "FREDJI",
+    "category": "tropical_vlog",
+    "filename": "tropical_vlog/happy-life-by-fredji.mp3",
+    "mood_tags": [
+      "happy",
+      "tropical",
+      "vlog",
+      "summer",
+      "bright",
+      "travel"
+    ],
+    "license_note": "Royalty-free / Vlog No Copyright Music (FREDJI)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_crying_over_you",
+    "title": "Crying Over You (Instrumental)",
+    "artist": "christophermorrow",
+    "category": "hiphop_chill",
+    "filename": "hiphop_chill/hip-hop-rap-instrumental-crying-over-you-by-christophermorrow.mp3",
+    "mood_tags": [
+      "hiphop",
+      "chill",
+      "emotional",
+      "street",
+      "urban"
+    ],
+    "license_note": "Creative Commons / Royalty-free (christophermorrow)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_kodomoi_wonderland",
+    "title": "Wonderland",
+    "artist": "KODOMOi & Declan DP",
+    "category": "japanese_future_bass",
+    "filename": "japanese_future_bass/KODOMOi, Declan DP - Wonderland.mp3",
+    "mood_tags": [
+      "japanese",
+      "kawaii",
+      "bright",
+      "upbeat",
+      "vlog",
+      "tokyo"
+    ],
+    "license_note": "Creative Commons / Royalty-free (KODOMOi & Declan DP)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_spring_in_my_step",
+    "title": "Spring In My Step",
+    "artist": "Silent Partner",
+    "category": "upbeat_vlog",
+    "filename": "upbeat_vlog/Spring In My Step - Silent Partner.mp3",
+    "mood_tags": [
+      "spring",
+      "cheerful",
+      "playful",
+      "walk",
+      "vlog"
+    ],
+    "license_note": "YouTube Audio Library (Silent Partner)",
+    "source_url": ""
+  },
+  {
+    "music_id": "bgm_sugar_zone",
+    "title": "Sugar Zone",
+    "artist": "Silent Partner",
+    "category": "upbeat_vlog",
+    "filename": "upbeat_vlog/Sugar Zone - Silent Partner.mp3",
+    "mood_tags": [
+      "fun",
+      "sweet",
+      "food",
+      "vlog",
+      "upbeat"
+    ],
+    "license_note": "YouTube Audio Library (Silent Partner)",
+    "source_url": ""
   },
   {
     "music_id": "bgm_3_am_echoes",
