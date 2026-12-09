@@ -26,6 +26,13 @@ class MediaItem(BaseModel):
     captured_at: Optional[datetime] = None
     uploader: str = "Traveler"
     thumbnail_path: Optional[Path] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    spot_name: Optional[str] = None
+    cluster_id: Optional[str] = None
+    quote_text: Optional[str] = None
+    quote_speaker: Optional[str] = None
+    is_anonymous_quote: bool = False
 
     @property
     def aspect_ratio(self) -> float:
@@ -65,6 +72,41 @@ class MusicTrack(BaseModel):
     source_url: str = ""
 
 
+class QuoteEntry(BaseModel):
+    """Message board quote aligned with Firestore /trips/{tripId}/quotes."""
+
+    id: str = ""
+    text: str = ""
+    speaker: str = ""
+    isAnonymous: bool = False
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    date: str = ""
+    createdAtMs: Optional[int] = None
+    media_files: list[str] = Field(default_factory=list)
+    media: list[dict] = Field(default_factory=list)
+
+
+class SpotEntry(BaseModel):
+    """Trip POI spot aligned with trips/<tripId>/data.js mapSpots/itinerary."""
+
+    name: str
+    lat: float
+    lng: float
+    category: str = ""
+    desc: str = ""
+
+
+class GeoCluster(BaseModel):
+    """Spatio-temporal stop cluster derived from media GPS coordinates."""
+
+    cluster_id: str
+    center_lat: float
+    center_lng: float
+    place_name: Optional[str] = None
+    media_ids: list[str] = Field(default_factory=list)
+
+
 class DurationPlan(BaseModel):
     """Target clip count and candidate pool sizing derived from desired duration."""
 
@@ -87,6 +129,7 @@ class EDLClip(BaseModel):
     duration_sec: float = 2.2
     motion: MotionType = "zoom_in"
     landmark_label: Optional[str] = None
+    caption_text: Optional[str] = None
     narrative_role: NarrativeRole = "build"
 
 
@@ -108,6 +151,7 @@ class AudioPlan(BaseModel):
     music_path: Path
     bgm_start_sec: float
     target_duration_sec: float
+    music_credit: str = ""
     beat_times: list[float] = Field(default_factory=list)
     snapped_durations: list[float] = Field(default_factory=list)
 
@@ -126,9 +170,14 @@ class PipelineReport(BaseModel):
     required_min_assets: int = 15
     selected_clip_count: int = 0
     music_used: str = "none"
+    music_artist: str = ""
+    music_license_note: str = ""
+    music_credit: str = ""
     bgm_start_sec: float = 0.0
     vision_backend: str = ""
     director_backend: str = ""
     director_model_used: str = ""
     scenic_ratio_requested: Optional[float] = None
+    geo_clusters_count: int = 0
+    quotes_matched_count: int = 0
     featured_landmarks: list[str] = Field(default_factory=list)

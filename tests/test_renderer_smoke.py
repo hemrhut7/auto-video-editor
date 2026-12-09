@@ -4,17 +4,30 @@ import numpy as np
 import soundfile as sf
 from moviepy import VideoFileClip
 from PIL import Image, ImageDraw
+from PIL.TiffImagePlugin import IFDRational
 
 from auto_video_editor.config import PipelineConfig
 from auto_video_editor.pipeline import run_pipeline
 
 
-def _make_sample_photo(path: Path, width: int, height: int, color: tuple[int, int, int]) -> None:
+def _make_sample_photo(
+    path: Path,
+    width: int,
+    height: int,
+    color: tuple[int, int, int],
+    lat_dms: tuple | None = None,
+    lng_dms: tuple | None = None,
+) -> None:
     img = Image.new("RGB", (width, height), color)
     draw = ImageDraw.Draw(img)
     draw.rectangle([40, 40, width - 40, height - 40], outline=(255, 255, 255), width=6)
     draw.ellipse([width // 3, height // 3, 2 * width // 3, 2 * height // 3], fill=(240, 200, 80))
-    img.save(path, format="JPEG", quality=90)
+    if lat_dms and lng_dms:
+        exif = img.getexif()
+        exif[0x8825] = {1: "N", 2: lat_dms, 3: "E", 4: lng_dms}
+        img.save(path, format="JPEG", quality=90, exif=exif)
+    else:
+        img.save(path, format="JPEG", quality=90)
 
 
 def test_offline_pipeline_renders_vertical_mp4(tmp_path: Path):
@@ -25,9 +38,25 @@ def test_offline_pipeline_renders_vertical_mp4(tmp_path: Path):
     input_dir.mkdir()
     music_dir.mkdir()
 
-    _make_sample_photo(input_dir / "p1_portrait.jpg", 720, 1280, (40, 90, 150))
+    _make_sample_photo(
+        input_dir / "p1_portrait.jpg",
+        720,
+        1280,
+        (40, 90, 150),
+        lat_dms=(IFDRational(33, 1), IFDRational(40, 1), IFDRational(5736, 100)),
+        lng_dms=(IFDRational(135, 1), IFDRational(20, 1), IFDRational(3660, 100)),
+    )
     _make_sample_photo(input_dir / "p2_landscape.jpg", 1280, 720, (150, 70, 50))
     _make_sample_photo(input_dir / "p3_square.jpg", 900, 900, (50, 130, 80))
+
+    (input_dir / "spots.json").write_text(
+        '[{"name": "白良濱白色沙灘", "lat": 33.6826, "lng": 135.3435, "category": "景點"}]',
+        encoding="utf-8",
+    )
+    (input_dir / "quotes.json").write_text(
+        '[{"id": "q1", "text": "白良濱夕陽超美！", "speaker": "牡蠣", "isAnonymous": false, "media_files": ["p1_portrait.jpg"]}]',
+        encoding="utf-8",
+    )
 
     sr = 22050
     t = np.linspace(0, 8, sr * 8, endpoint=False)
@@ -57,6 +86,9 @@ def test_offline_pipeline_renders_vertical_mp4(tmp_path: Path):
 
     assert report.output_video_path.exists()
     assert report.edl_path.exists()
+    assert report.geo_clusters_count >= 1
+    assert report.quotes_matched_count == 1
+    assert "白良濱白色沙灘" in report.featured_landmarks
     assert abs(report.actual_duration_sec - 6.0) <= 0.5
 
     clip = VideoFileClip(str(report.output_video_path))

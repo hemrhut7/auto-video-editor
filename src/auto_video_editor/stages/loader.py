@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
@@ -31,17 +32,87 @@ class MediaSource(ABC):
 
 
 def _parse_exif_datetime(img: Image.Image, fallback_path: Path) -> datetime:
-    """Extract EXIF DateTimeOriginal or fall back to file modification time."""
+    """Extract EXIF DateTimeOriginal (Exif Sub-IFD 0x8769) or fall back to file mtime."""
     try:
         exif = img.getexif()
         if exif:
-            tag_map = {ExifTags.TAGS.get(k, k): v for k, v in exif.items()}
-            raw_dt = tag_map.get("DateTimeOriginal") or tag_map.get("DateTime")
+            raw_dt = None
+            try:
+                exif_sub = exif.get_ifd(0x8769)
+                if exif_sub:
+                    raw_dt = exif_sub.get(36867) or exif_sub.get(36868)
+            except Exception:
+                pass
+            if not raw_dt:
+                tag_map = {ExifTags.TAGS.get(k, k): v for k, v in exif.items()}
+                raw_dt = tag_map.get("DateTimeOriginal") or tag_map.get("DateTime")
+            if isinstance(raw_dt, bytes):
+                raw_dt = raw_dt.decode("ascii", errors="ignore")
             if isinstance(raw_dt, str):
-                return datetime.strptime(raw_dt.strip(), "%Y:%m:%d %H:%M:%S")
+                cleaned = raw_dt.strip("\x00 ").strip()
+                if cleaned and not cleaned.startswith("0000:00:00"):
+                    return datetime.strptime(cleaned, "%Y:%m:%d %H:%M:%S")
     except Exception:
         pass
     return datetime.fromtimestamp(fallback_path.stat().st_mtime)
+
+
+def _decode_ref(val: object, default: str) -> str:
+    if isinstance(val, bytes):
+        return val.decode("ascii", errors="ignore").strip("\x00 ").upper() or default
+    return str(val or default).strip("\x00 ").upper() or default
+
+
+def _dms_to_decimal(dms: object) -> Optional[float]:
+    """Convert EXIF DMS (degrees, minutes, seconds) rationals or floats to decimal degrees."""
+    try:
+        vals = []
+        for part in dms:  # type: ignore[union-attr]
+            if isinstance(part, tuple) and len(part) == 2:
+                num, den = part
+                if den == 0:
+                    return None
+                vals.append(float(num) / float(den))
+            else:
+                vals.append(float(part))
+        if len(vals) != 3:
+            return None
+        val = vals[0] + vals[1] / 60.0 + vals[2] / 3600.0
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
+
+
+def _parse_exif_gps(img: Image.Image) -> Optional[tuple[float, float]]:
+    """Extract decimal (lat, lng) from EXIF GPSInfo IFD (0x8825) for JPEG and HEIC."""
+    try:
+        exif = img.getexif()
+        if not exif:
+            return None
+        gps_ifd = exif.get_ifd(0x8825)
+        if not gps_ifd:
+            return None
+        lat_raw = gps_ifd.get(2)
+        lng_raw = gps_ifd.get(4)
+        if lat_raw is None or lng_raw is None:
+            return None
+        lat = _dms_to_decimal(lat_raw)
+        lng = _dms_to_decimal(lng_raw)
+        if lat is None or lng is None:
+            return None
+
+        lat_ref = _decode_ref(gps_ifd.get(1), "N")
+        lng_ref = _decode_ref(gps_ifd.get(3), "E")
+        if lat_ref == "S":
+            lat = -abs(lat)
+        if lng_ref == "W":
+            lng = -abs(lng)
+
+        if abs(lat) <= 90.0 and abs(lng) <= 180.0 and (lat != 0.0 or lng != 0.0):
+            return round(lat, 6), round(lng, 6)
+    except Exception:
+        pass
+    return None
 
 
 def _make_thumbnail(img: Image.Image, dest_path: Path, max_dim: int = 768) -> Path:
@@ -75,9 +146,11 @@ def _inspect_video(video_path: Path, thumb_path: Path) -> Optional[tuple[int, in
             return None
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        # Use decoded frame shape so rotated smartphone vertical videos report true orientation
+        frame_h, frame_w = rgb.shape[:2]
         pil_img = Image.fromarray(rgb)
         _make_thumbnail(pil_img, thumb_path)
-        return width, height, float(duration_sec), thumb_path
+        return int(frame_w), int(frame_h), float(duration_sec), thumb_path
     finally:
         cap.release()
 
@@ -109,6 +182,7 @@ class LocalFolderSource(MediaSource):
                 try:
                     with Image.open(file_path) as raw_img:
                         captured_at = _parse_exif_datetime(raw_img, file_path)
+                        coords = _parse_exif_gps(raw_img)
                         oriented = ImageOps.exif_transpose(raw_img)
                         width, height = oriented.size
                         idx += 1
@@ -125,6 +199,8 @@ class LocalFolderSource(MediaSource):
                                 captured_at=captured_at,
                                 uploader=self.default_uploader,
                                 thumbnail_path=thumb_path,
+                                lat=coords[0] if coords else None,
+                                lng=coords[1] if coords else None,
                             )
                         )
                 except Exception:

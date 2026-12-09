@@ -1,0 +1,195 @@
+from datetime import datetime, timezone
+from pathlib import Path
+
+from PIL import Image
+from PIL.TiffImagePlugin import IFDRational
+
+from auto_video_editor.duration import plan_duration
+from auto_video_editor.models import MediaItem, QuoteEntry, SpotEntry, VisionFeatures
+from auto_video_editor.stages.director import LocalHeuristicDirector
+from auto_video_editor.stages.geo_context import (
+    attach_quotes_to_media,
+    cluster_media_by_location,
+    haversine_meters,
+    match_nearest_spot,
+)
+from auto_video_editor.stages.loader import _parse_exif_gps
+
+
+def test_parse_exif_gps_with_dms_and_hemisphere(tmp_path: Path):
+    img = Image.new("RGB", (100, 100), (10, 20, 30))
+    exif = img.getexif()
+    # 33 deg 40 min 57.36 sec N, 135 deg 20 min 36.60 sec E (Shirahama)
+    exif[0x8825] = {
+        1: "N",
+        2: (IFDRational(33, 1), IFDRational(40, 1), IFDRational(5736, 100)),
+        3: "E",
+        4: (IFDRational(135, 1), IFDRational(20, 1), IFDRational(3660, 100)),
+    }
+    p = tmp_path / "gps.jpg"
+    img.save(p, exif=exif)
+
+    with Image.open(p) as loaded:
+        coords = _parse_exif_gps(loaded)
+    assert coords is not None
+    lat, lng = coords
+    assert abs(lat - 33.6826) < 0.001
+    assert abs(lng - 135.3435) < 0.001
+
+
+def test_parse_exif_gps_south_west_negative(tmp_path: Path):
+    img = Image.new("RGB", (80, 80), (10, 20, 30))
+    exif = img.getexif()
+    exif[0x8825] = {
+        1: "S",
+        2: (33.0, 30.0, 0.0),
+        3: "W",
+        4: (70.0, 30.0, 0.0),
+    }
+    p = tmp_path / "sw.jpg"
+    img.save(p, exif=exif)
+    with Image.open(p) as loaded:
+        coords = _parse_exif_gps(loaded)
+    assert coords == (-33.5, -70.5)
+
+
+def test_haversine_and_spot_matching():
+    spots = [
+        SpotEntry(name="白良濱白色沙灘", lat=33.6826, lng=135.3435, category="景點"),
+        SpotEntry(name="Toretore 市場", lat=33.6810, lng=135.3748, category="美食"),
+    ]
+    assert haversine_meters(33.6826, 135.3435, 33.6830, 135.3440) < 100
+    assert match_nearest_spot(33.6830, 135.3440, spots, radius_m=400.0) == "白良濱白色沙灘"
+    assert match_nearest_spot(35.0116, 135.7681, spots, radius_m=400.0) is None
+
+
+def test_spatial_clustering_and_quote_privacy(tmp_path: Path):
+    t0 = datetime(2027, 5, 16, 9, 30, tzinfo=timezone.utc)
+    t1 = datetime(2027, 5, 16, 9, 35, tzinfo=timezone.utc)
+    t2 = datetime(2027, 5, 16, 12, 0, tzinfo=timezone.utc)
+
+    items = [
+        MediaItem(
+            media_id="m_1",
+            file_path=tmp_path / "shirahama_1.jpg",
+            media_type="photo",
+            width=1080,
+            height=1920,
+            captured_at=t0,
+            lat=33.6826,
+            lng=135.3435,
+        ),
+        MediaItem(
+            media_id="m_2",
+            file_path=tmp_path / "shirahama_2.jpg",
+            media_type="photo",
+            width=1080,
+            height=1920,
+            captured_at=t1,
+            lat=33.6828,
+            lng=135.3438,
+        ),
+        MediaItem(
+            media_id="m_3",
+            file_path=tmp_path / "toretore_1.jpg",
+            media_type="photo",
+            width=1920,
+            height=1080,
+            captured_at=t2,
+            lat=33.6810,
+            lng=135.3748,
+        ),
+    ]
+    features = {m.media_id: VisionFeatures(media_id=m.media_id, overall_score=0.5) for m in items}
+    spots = [
+        SpotEntry(name="白良濱白色沙灘", lat=33.6826, lng=135.3435),
+        SpotEntry(name="Toretore 市場", lat=33.6810, lng=135.3748),
+    ]
+
+    clusters = cluster_media_by_location(items, features, spots=spots, radius_m=400.0)
+    assert len(clusters) == 2
+    assert items[0].cluster_id == items[1].cluster_id
+    assert items[2].cluster_id != items[0].cluster_id
+    assert items[0].spot_name == "白良濱白色沙灘"
+    assert items[2].spot_name == "Toretore 市場"
+
+    quotes = [
+        QuoteEntry(
+            id="q1",
+            text="沙灘踏浪超開心！",
+            speaker="牡蠣",
+            isAnonymous=False,
+            media_files=["shirahama_1.jpg"],
+        ),
+        QuoteEntry(
+            id="q2",
+            text="偷偷說這家海鮮超猛",
+            speaker="真實姓名不該出現",
+            isAnonymous=True,
+            lat=33.6811,
+            lng=135.3749,
+            createdAtMs=int(t2.timestamp() * 1000) + 10_000,
+        ),
+    ]
+
+    matched = attach_quotes_to_media(items, features, quotes)
+    assert matched == 2
+    assert items[0].quote_text == "沙灘踏浪超開心！"
+    assert items[0].quote_speaker == "牡蠣"
+    assert features["m_1"].overall_score > 0.5
+
+    # Anonymous quote must NEVER keep speaker name
+    assert items[2].quote_text == "偷偷說這家海鮮超猛"
+    assert items[2].is_anonymous_quote is True
+    assert items[2].quote_speaker is None
+
+
+def test_local_director_covers_clusters_and_respects_no_captions(tmp_path: Path):
+    items = []
+    feats = {}
+    for cid in ["stop_01", "stop_02", "stop_03"]:
+        for j in range(3):
+            mid = f"{cid}_{j}"
+            items.append(
+                MediaItem(
+                    media_id=mid,
+                    file_path=tmp_path / f"{mid}.jpg",
+                    media_type="photo",
+                    width=1080,
+                    height=1920,
+                    cluster_id=cid,
+                    spot_name=f"Place {cid}",
+                    quote_text=f"留言 {mid}" if j == 0 else None,
+                    quote_speaker="小花" if j == 0 else None,
+                )
+            )
+            feats[mid] = VisionFeatures(media_id=mid, overall_score=0.9 if cid == "stop_01" else 0.5)
+
+    plan = plan_duration(target_duration_sec=8.8, available_count=len(items), pace="balanced")
+    director = LocalHeuristicDirector()
+
+    edl_with_cap = director.direct(
+        candidates=items,
+        features=feats,
+        music_library=[],
+        duration_plan=plan,
+        title="Trip",
+        subtitle="",
+        enable_captions=True,
+    )
+    chosen_clusters = {
+        next(m.cluster_id for m in items if m.media_id == c.media_id) for c in edl_with_cap.clips
+    }
+    assert chosen_clusters == {"stop_01", "stop_02", "stop_03"}
+    assert any(c.caption_text for c in edl_with_cap.clips)
+
+    edl_no_cap = director.direct(
+        candidates=items,
+        features=feats,
+        music_library=[],
+        duration_plan=plan,
+        title="Trip",
+        subtitle="",
+        enable_captions=False,
+    )
+    assert all(c.caption_text is None for c in edl_no_cap.clips)

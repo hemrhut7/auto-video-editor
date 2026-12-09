@@ -59,6 +59,11 @@ class PipelineConfig:
     director_backend: Literal["gemini", "local"] = "gemini"
     gemini_model: str = "gemini-4-hydrogen"
     scenic_ratio: Optional[float] = None
+    quotes_file: Optional[Path] = None
+    spots_file: Optional[Path] = None
+    enable_captions: bool = True
+    enable_geocode: bool = False
+    cluster_radius_m: float = 400.0
     gemini_api_key: Optional[str] = None
     google_application_credentials: Optional[str] = None
     music_dir: Path = field(default_factory=lambda: DEFAULT_MODULE_ROOT / "assets" / "music")
@@ -93,4 +98,3 @@ class PipelineConfig:
                 if not creds_path.is_absolute():
                     creds_path = (DEFAULT_MODULE_ROOT / creds_path).resolve()
                 self.google_application_credentials = str(creds_path)
-                os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = self.google_application_credentials

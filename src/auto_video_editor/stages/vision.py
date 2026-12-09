@@ -5,6 +5,7 @@ from pathlib import Path
 
 import cv2
 import imagehash
+import numpy as np
 from PIL import Image
 
 from ..models import MediaItem, VisionFeatures
@@ -24,6 +25,16 @@ def compute_phash(image_path: Path) -> imagehash.ImageHash:
         return imagehash.phash(img.convert("RGB"))
 
 
+def _compute_phash_and_sharpness(image_path: Path) -> tuple[str, int, float]:
+    """Single-read computation of perceptual hash (hex + int) and Laplacian sharpness."""
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        ph_str = str(imagehash.phash(rgb))
+        gray = np.asarray(rgb.convert("L"), dtype=np.uint8)
+    sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var()) if gray.size > 0 else 0.0
+    return ph_str, int(ph_str, 16), sharp
+
+
 def deduplicate_and_filter(
     items: list[MediaItem],
     hamming_threshold: int = 6,
@@ -38,32 +49,31 @@ def deduplicate_and_filter(
     if not items:
         return [], {}
 
-    scored: list[tuple[MediaItem, imagehash.ImageHash, float]] = []
+    scored: list[tuple[MediaItem, int, float]] = []
     meta_map: dict[str, tuple[str, float]] = {}
 
     for item in items:
         img_path = item.thumbnail_path or item.file_path
-        ph = compute_phash(img_path)
-        sharp = compute_sharpness(img_path)
-        scored.append((item, ph, sharp))
-        meta_map[item.media_id] = (str(ph), sharp)
+        ph_str, ph_int, sharp = _compute_phash_and_sharpness(img_path)
+        scored.append((item, ph_int, sharp))
+        meta_map[item.media_id] = (ph_str, sharp)
 
-    kept_groups: list[tuple[MediaItem, imagehash.ImageHash, float]] = []
-    for item, ph, sharp in scored:
+    kept_groups: list[tuple[MediaItem, int, float]] = []
+    for item, ph_int, sharp in scored:
         if item.media_type == "video":
-            kept_groups.append((item, ph, sharp))
+            kept_groups.append((item, ph_int, sharp))
             continue
 
         matched_idx = None
         for idx, (existing_item, existing_ph, _) in enumerate(kept_groups):
-            if existing_item.media_type == "photo" and (ph - existing_ph) <= hamming_threshold:
+            if existing_item.media_type == "photo" and (ph_int ^ existing_ph).bit_count() <= hamming_threshold:
                 matched_idx = idx
                 break
 
         if matched_idx is None:
-            kept_groups.append((item, ph, sharp))
+            kept_groups.append((item, ph_int, sharp))
         elif sharp > kept_groups[matched_idx][2]:
-            kept_groups[matched_idx] = (item, ph, sharp)
+            kept_groups[matched_idx] = (item, ph_int, sharp)
 
     non_blurry = [
         entry
@@ -110,7 +120,10 @@ class LocalVisionAnalyzer(VisionAnalyzer):
         results: dict[str, VisionFeatures] = {}
         for item in items:
             img_path = item.thumbnail_path or item.file_path
-            phash_str, sharp = precomputed.get(item.media_id, ("", compute_sharpness(img_path)))
+            if item.media_id in precomputed:
+                phash_str, sharp = precomputed[item.media_id]
+            else:
+                phash_str, sharp = "", compute_sharpness(img_path)
             face_count = 0
             focal_x, focal_y = 0.5, 0.5
 
@@ -159,8 +172,15 @@ class GCPVisionAnalyzer(VisionAnalyzer):
         5: 1.0,  # VERY_LIKELY
     }
 
-    def __init__(self, batch_size: int = 16) -> None:
+    def __init__(
+        self,
+        batch_size: int = 16,
+        max_batch_bytes: int = 6_500_000,
+        credentials_path: str | None = None,
+    ) -> None:
         self.batch_size = batch_size
+        self.max_batch_bytes = max_batch_bytes
+        self.credentials_path = credentials_path
 
     def analyze(
         self,
@@ -169,32 +189,48 @@ class GCPVisionAnalyzer(VisionAnalyzer):
     ) -> dict[str, VisionFeatures]:
         from google.cloud import vision
 
-        client = vision.ImageAnnotatorClient()
+        if self.credentials_path and Path(self.credentials_path).exists():
+            client = vision.ImageAnnotatorClient.from_service_account_file(self.credentials_path)
+        else:
+            client = vision.ImageAnnotatorClient()
+
         features = [
             vision.Feature(type_=vision.Feature.Type.FACE_DETECTION, max_results=10),
             vision.Feature(type_=vision.Feature.Type.LANDMARK_DETECTION, max_results=3),
             vision.Feature(type_=vision.Feature.Type.LABEL_DETECTION, max_results=6),
         ]
 
-        results: dict[str, VisionFeatures] = {}
-        for start in range(0, len(items), self.batch_size):
-            batch = items[start : start + self.batch_size]
-            requests = []
-            dims: list[tuple[int, int]] = []
-            for item in batch:
-                img_path = item.thumbnail_path or item.file_path
-                with Image.open(img_path) as im:
-                    dims.append(im.size)
-                content = img_path.read_bytes()
-                requests.append(
-                    vision.AnnotateImageRequest(
-                        image=vision.Image(content=content),
-                        features=features,
-                    )
-                )
+        # Build payload-bounded batches (<= batch_size items AND <= max_batch_bytes raw bytes)
+        batches: list[list[tuple[MediaItem, tuple[int, int], bytes]]] = []
+        cur_batch: list[tuple[MediaItem, tuple[int, int], bytes]] = []
+        cur_bytes = 0
+        for item in items:
+            img_path = item.thumbnail_path or item.file_path
+            content = img_path.read_bytes()
+            with Image.open(img_path) as im:
+                dim = im.size
+            if cur_batch and (
+                len(cur_batch) >= self.batch_size or cur_bytes + len(content) > self.max_batch_bytes
+            ):
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_bytes = 0
+            cur_batch.append((item, dim, content))
+            cur_bytes += len(content)
+        if cur_batch:
+            batches.append(cur_batch)
 
+        results: dict[str, VisionFeatures] = {}
+        for batch in batches:
+            requests = [
+                vision.AnnotateImageRequest(
+                    image=vision.Image(content=content),
+                    features=features,
+                )
+                for _, _, content in batch
+            ]
             response = client.batch_annotate_images(requests=requests)
-            for item, (w, h), resp in zip(batch, dims, response.responses):
+            for (item, (w, h), _), resp in zip(batch, response.responses):
                 phash_str, sharp = precomputed.get(item.media_id, ("", 0.0))
                 if resp.error.message:
                     results[item.media_id] = VisionFeatures(

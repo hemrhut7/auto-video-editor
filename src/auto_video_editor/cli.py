@@ -75,6 +75,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target ratio (0.0 to 1.0) of pure scenic photos (no faces) in selected clips",
     )
     parser.add_argument(
+        "--quotes",
+        type=Path,
+        default=None,
+        help="Optional JSON file containing message board quotes (aligned with Firestore quotes)",
+    )
+    parser.add_argument(
+        "--spots",
+        type=Path,
+        default=None,
+        help="Optional JSON file containing trip POI coordinates (exported from trips/<tripId>/data.js)",
+    )
+    parser.add_argument(
+        "--no-captions",
+        action="store_true",
+        help="Disable rendering quote captions on video frames (quotes still inform selection)",
+    )
+    parser.add_argument(
+        "--geocode",
+        action="store_true",
+        help="Enable low-frequency OSM Nominatim reverse geocoding per location cluster centroid",
+    )
+    parser.add_argument(
         "--music-dir",
         type=Path,
         default=DEFAULT_MODULE_ROOT / "assets" / "music",
@@ -91,6 +113,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.scenic_ratio is not None and not (0.0 <= args.scenic_ratio <= 1.0):
         parser.error("--scenic-ratio must be between 0.0 and 1.0")
+    if args.fps <= 0:
+        parser.error("--fps must be greater than 0")
+    if not (0 < args.min_assets_30s <= args.min_assets_60s <= args.min_assets_90s):
+        parser.error("Asset thresholds must satisfy 0 < min_assets_30s <= min_assets_60s <= min_assets_90s")
 
     raw_duration = str(args.duration).strip().lower()
     if raw_duration == "auto":
@@ -118,6 +144,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         director_backend=args.director,
         gemini_model=args.gemini_model,
         scenic_ratio=args.scenic_ratio,
+        quotes_file=args.quotes,
+        spots_file=args.spots,
+        enable_captions=not args.no_captions,
+        enable_geocode=args.geocode,
         music_dir=args.music_dir,
         fps=args.fps,
     )
@@ -135,5 +165,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"     Duration: {report.actual_duration_sec}s (target: {report.target_duration_sec}s)")
     print(f"     Clips: {report.selected_clip_count} selected from {report.total_raw_media} raw files")
     print(f"     BGM: {report.music_used} (start @ {report.bgm_start_sec}s)")
+    if report.music_credit:
+        print(f"     Credit: {report.music_credit}")
     print(f"     EDL: {report.edl_path}")
     return 0

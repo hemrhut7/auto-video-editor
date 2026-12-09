@@ -39,12 +39,12 @@ def plan_duration(
 
     avg_clip_sec = PACE_AVG_SECONDS[pace]
     raw_target = max(1, round(target_duration_sec / avg_clip_sec))
-    min_floor = max(1, min(available_count, max(3, math.floor(target_duration_sec / 4.5))))
+    min_floor = min(available_count, max(3, math.floor(target_duration_sec / 4.5)))
     max_ceil = min(available_count, max(min_floor, math.ceil(target_duration_sec / 1.2)))
 
     target_clip_count = max(min_floor, min(available_count, raw_target))
-    min_clips = max(1, min(target_clip_count, target_clip_count - 1))
-    max_clips = min(available_count, max(target_clip_count, min(max_ceil, target_clip_count + 2)))
+    min_clips = max(1, target_clip_count - 1)
+    max_clips = max(target_clip_count, min(max_ceil, target_clip_count + 2))
 
     candidate_pool_size = min(available_count, max(30, math.ceil(target_clip_count * 2.5)))
 
