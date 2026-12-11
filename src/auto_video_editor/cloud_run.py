@@ -16,11 +16,35 @@ from .stages.firebase_source import (
 )
 
 
+def resolve_cloud_run_dates(
+    db: object,
+    trip_id: str,
+    target_date_env: str = "",
+    target_dates_env: str = "",
+) -> tuple[str, list[str]]:
+    """
+    Resolve (primary_target_date, covered_dates) for a Cloud Run Job execution.
+    When TARGET_DATES (comma-separated YYYY-MM-DD) is provided, use those explicit dates
+    directly; otherwise fall back to TARGET_DATE + any prior deferred dates.
+    """
+    explicit_dates = sorted({d.strip() for d in target_dates_env.split(",") if d.strip()})
+    clean_target = target_date_env.strip()
+    if explicit_dates:
+        primary_date = clean_target or explicit_dates[-1]
+        covered_dates = sorted(set(explicit_dates) | {primary_date})
+        return primary_date, covered_dates
+
+    primary_date = clean_target or datetime.now().strftime("%Y-%m-%d")
+    covered_dates = resolve_pending_dates(db, trip_id, primary_date)
+    return primary_date, covered_dates
+
+
 def main() -> int:
     """Cloud Run Jobs entrypoint driven by environment variables (zero hardcoded trips)."""
     trip_id = os.environ.get("TRIP_ID", "").strip()
     bucket_name = os.environ.get("GCS_BUCKET", "").strip()
-    target_date = os.environ.get("TARGET_DATE", "").strip() or datetime.now().strftime("%Y-%m-%d")
+    target_date_env = os.environ.get("TARGET_DATE", "").strip()
+    target_dates_env = os.environ.get("TARGET_DATES", "").strip()
 
     if not trip_id or not bucket_name:
         print("[ERROR] TRIP_ID and GCS_BUCKET environment variables are required.", file=sys.stderr)
@@ -31,7 +55,12 @@ def main() -> int:
     db = firestore.Client()
     storage_client = storage.Client()
 
-    covered_dates = resolve_pending_dates(db, trip_id, target_date)
+    target_date, covered_dates = resolve_cloud_run_dates(
+        db=db,
+        trip_id=trip_id,
+        target_date_env=target_date_env,
+        target_dates_env=target_dates_env,
+    )
     source = FirebaseMediaSource(
         trip_id=trip_id,
         target_dates=covered_dates,

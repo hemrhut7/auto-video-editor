@@ -126,3 +126,39 @@ def test_resolve_pending_dates_and_publish_merges_deferred_days(tmp_path: Path):
     assert res["bgmCredit"] == report.music_credit
     assert fake_docs["2027-05-15"]["status"] == "merged"
     assert fake_docs["2027-05-15"]["mergedInto"] == "2027-05-16"
+
+
+def test_resolve_cloud_run_dates_supports_explicit_target_dates():
+    from auto_video_editor.cloud_run import resolve_cloud_run_dates
+
+    fake_docs = {
+        "2027-05-14": {"dateKey": "2027-05-14", "status": "deferred"},
+    }
+
+    class FakeSnap:
+        def __init__(self, doc_id, data):
+            self.id = doc_id
+            self._data = data
+
+        def to_dict(self):
+            return dict(self._data)
+
+    col = MagicMock()
+    col.stream.return_value = [FakeSnap(k, v) for k, v in fake_docs.items()]
+    db = MagicMock()
+    db.collection.return_value.document.return_value.collection.return_value = col
+
+    # Without TARGET_DATES -> falls back to TARGET_DATE + prior deferred dates
+    primary, covered = resolve_cloud_run_dates(db, "trip-x", target_date_env="2027-05-16", target_dates_env="")
+    assert primary == "2027-05-16"
+    assert covered == ["2027-05-14", "2027-05-16"]
+
+    # With TARGET_DATES -> uses explicit comma-separated dates
+    primary2, covered2 = resolve_cloud_run_dates(
+        db,
+        "trip-x",
+        target_date_env="",
+        target_dates_env="2027-05-15, 2027-05-16",
+    )
+    assert primary2 == "2027-05-16"
+    assert covered2 == ["2027-05-15", "2027-05-16"]
