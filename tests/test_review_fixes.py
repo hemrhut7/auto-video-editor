@@ -80,3 +80,27 @@ def test_format_music_credit_includes_title_artist_and_license():
     assert "Bamboo Shadow Waltz" in credit
     assert "Open Lo-Fi (CC0)" in credit
     assert "CC0 1.0 Universal" in credit
+
+
+def test_find_default_music_dir_falls_back_to_cwd_when_package_installed_elsewhere(
+    tmp_path: Path, monkeypatch
+):
+    from auto_video_editor import config as cfg_mod
+
+    fake_site_packages = tmp_path / "site-packages-root"
+    fake_cwd = tmp_path / "app"
+    cwd_music = fake_cwd / "assets" / "music"
+    cwd_music.mkdir(parents=True)
+    (cwd_music / "music_library.json").write_text("[]", encoding="utf-8")
+
+    monkeypatch.delenv("MUSIC_DIR", raising=False)
+    monkeypatch.setattr(cfg_mod, "DEFAULT_MODULE_ROOT", fake_site_packages)
+    monkeypatch.chdir(fake_cwd)
+
+    assert cfg_mod.find_default_music_dir() == cwd_music
+
+    env_music = tmp_path / "custom-music"
+    env_music.mkdir()
+    (env_music / "music_library.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setenv("MUSIC_DIR", str(env_music))
+    assert cfg_mod.find_default_music_dir() == env_music

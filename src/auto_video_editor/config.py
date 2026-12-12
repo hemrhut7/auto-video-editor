@@ -26,6 +26,23 @@ DEFAULT_GEMINI_FALLBACK_CHAIN: list[str] = [
 DEFAULT_MODULE_ROOT = Path(__file__).resolve().parents[2]
 
 
+def find_default_music_dir() -> Path:
+    """Locate the BGM library directory across editable installs, CWD, and Docker /app."""
+    env_dir = os.getenv("MUSIC_DIR", "").strip()
+    candidates: list[Path] = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        DEFAULT_MODULE_ROOT / "assets" / "music",
+        Path.cwd() / "assets" / "music",
+        Path("/app/assets/music"),
+    ])
+    for candidate in candidates:
+        if (candidate / "music_library.json").is_file():
+            return candidate
+    return candidates[0]
+
+
 def find_default_font() -> Optional[Path]:
     """Locate a CJK-capable TrueType/Collection font on Windows or Linux."""
     candidates = [
@@ -66,7 +83,7 @@ class PipelineConfig:
     cluster_radius_m: float = 400.0
     gemini_api_key: Optional[str] = None
     google_application_credentials: Optional[str] = None
-    music_dir: Path = field(default_factory=lambda: DEFAULT_MODULE_ROOT / "assets" / "music")
+    music_dir: Path = field(default_factory=find_default_music_dir)
     workspace_tmp_dir: Path = field(default_factory=lambda: DEFAULT_MODULE_ROOT / "workspace_tmp")
     width: int = 1080
     height: int = 1920
