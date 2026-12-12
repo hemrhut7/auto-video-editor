@@ -162,3 +162,155 @@ def test_resolve_cloud_run_dates_supports_explicit_target_dates():
     )
     assert primary2 == "2027-05-16"
     assert covered2 == ["2027-05-15", "2027-05-16"]
+
+
+def test_incremental_collection_picks_up_late_prior_day_uploads_and_excludes_consumed():
+    from auto_video_editor.stages.firebase_source import _collect_trip_highlight_inputs
+
+    quotes_docs = [
+        {
+            "id": "q-old-consumed",
+            "date": "2026-12-11",
+            "speaker": "寶包",
+            "text": "昨天的舊留言",
+            "media": [{"storagePath": "trips/demo/media/quotes/old.jpg"}],
+        },
+        {
+            "id": "q-late-upload",
+            "date": "2026-12-11",
+            "speaker": "腦辜",
+            "text": "昨天23:30補傳的宵夜照！",
+            "media": [{"storagePath": "trips/demo/media/quotes/late_2330.jpg"}],
+        },
+        {
+            "id": "q-future",
+            "date": "2026-12-13",
+            "speaker": "寶包",
+            "text": "明天的留言不應納入",
+            "media": [{"storagePath": "trips/demo/media/quotes/future.jpg"}],
+        },
+    ]
+    missions_docs = [
+        {
+            "id": "ms-1",
+            "dateKey": "2026-12-12",
+            "spotName": "網走監獄",
+            "submissions": [
+                {"storagePath": "trips/demo/media/missions/win.jpg", "author": "寶包", "rank": 1, "aiAwardTitle": "雪國構圖王"}
+            ],
+            "settlement": {
+                "ranking": [{"rank": 1, "author": "寶包", "awardTitle": "雪國構圖王"}]
+            },
+        }
+    ]
+    menus_docs = [
+        {
+            "id": "menu-old",
+            "date": "2026-12-11",
+            "restaurantType": "舊餐廳",
+            "mustTry": ["舊拉麵"],
+        },
+        {
+            "id": "menu-new",
+            "date": "2026-12-12",
+            "restaurantType": "湯咖哩名店",
+            "mustTry": ["招牌雞腿湯咖哩（¥1500）", "起司烤餅"],
+            "summary": "必點：招牌雞腿湯咖哩",
+        },
+    ]
+
+    entries, quotes, menus = _collect_trip_highlight_inputs(
+        quotes_docs=quotes_docs,
+        missions_docs=missions_docs,
+        menus_docs=menus_docs,
+        date_keys={"2026-12-12"},
+        consumed_storage_paths={"trips/demo/media/quotes/old.jpg"},
+        consumed_quote_ids={"q-old-consumed"},
+        consumed_menu_ids={"menu-old"},
+        incremental=True,
+        upper_bound_date="2026-12-12",
+    )
+
+    paths = [e["storage_path"] for e in entries]
+    assert "trips/demo/media/quotes/old.jpg" not in paths
+    assert "trips/demo/media/quotes/future.jpg" not in paths
+    assert "trips/demo/media/quotes/late_2330.jpg" in paths
+    assert "trips/demo/media/missions/win.jpg" in paths
+
+    win_entry = next(e for e in entries if e["storage_path"].endswith("win.jpg"))
+    assert win_entry["award_title"] == "雪國構圖王"
+    assert win_entry["award_rank"] == 1
+
+    assert [q.id for q in quotes] == ["q-late-upload"]
+    assert [m.id for m in menus] == ["menu-new"]
+    assert menus[0].restaurantType == "湯咖哩名店"
+
+
+def test_publish_highlight_result_persists_incremental_state(tmp_path: Path):
+    from auto_video_editor.stages.firebase_source import (
+        HIGHLIGHT_STATE_DOC_ID,
+        publish_highlight_result,
+    )
+
+    video = tmp_path / "out.mp4"
+    video.write_bytes(b"mp4-bytes")
+
+    fake_docs = {}
+
+    class FakeDocRef:
+        def __init__(self, doc_id):
+            self.doc_id = doc_id
+
+        def set(self, data, merge=False):
+            if merge and self.doc_id in fake_docs:
+                fake_docs[self.doc_id].update(data)
+            else:
+                fake_docs[self.doc_id] = dict(data)
+
+        def get(self):
+            snap = MagicMock()
+            snap.exists = self.doc_id in fake_docs
+            snap.to_dict.return_value = dict(fake_docs.get(self.doc_id, {}))
+            return snap
+
+    col = MagicMock()
+    col.document.side_effect = lambda doc_id: FakeDocRef(doc_id)
+    db = MagicMock()
+    db.collection.return_value.document.return_value.collection.return_value = col
+    storage_client = MagicMock()
+
+    report = PipelineReport(
+        status="rendered",
+        output_video_path=video,
+        target_duration_sec=60.0,
+        actual_duration_sec=59.5,
+        selected_clip_count=20,
+        story_cards_count=2,
+        title="雪國湯咖哩遠征記",
+        subtitle="12/07 ~ 12/12 網走到札幌",
+        updated_story_summary="- 12/07~12/12：走訪網走監獄、旭山動物園並排隊兩小時半吃湯咖哩。",
+    )
+
+    res = publish_highlight_result(
+        db=db,
+        storage_client=storage_client,
+        bucket_name="demo-bucket",
+        trip_id="demo-trip",
+        target_date="2026-12-12",
+        covered_dates=["2026-12-12"],
+        report=report,
+        title="fallback",
+        subtitle="fallback",
+        scanned_storage_paths=["trips/demo-trip/media/quotes/a.jpg"],
+        scanned_quote_ids=["q-1"],
+        scanned_menu_ids=["menu-1"],
+    )
+
+    assert res["title"] == "雪國湯咖哩遠征記"
+    assert res["storyCardsCount"] == 2
+    state = fake_docs[HIGHLIGHT_STATE_DOC_ID]
+    assert state["consumedStoragePaths"] == ["trips/demo-trip/media/quotes/a.jpg"]
+    assert state["consumedQuoteIds"] == ["q-1"]
+    assert state["consumedMenuIds"] == ["menu-1"]
+    assert "湯咖哩" in state["tripStorySummary"]
+    assert state["pastTitles"] == ["雪國湯咖哩遠征記"]

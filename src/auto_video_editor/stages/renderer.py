@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -14,23 +15,65 @@ except ImportError:
     pass
 from moviepy import (
     AudioFileClip,
+    CompositeAudioClip,
     CompositeVideoClip,
     ImageClip,
     VideoClip,
     VideoFileClip,
     concatenate_videoclips,
 )
-from moviepy.audio.fx import AudioFadeIn, AudioFadeOut, AudioLoop
+from moviepy.audio.fx import AudioFadeIn, AudioFadeOut, AudioLoop, MultiplyVolume
 from moviepy.video.fx import FadeIn, FadeOut, Loop
 
 from ..models import (
     AudioPlan,
     EDLClip,
     EditDecisionList,
+    MapTransition,
     MediaItem,
     MotionType,
+    StoryCard,
     VisionFeatures,
 )
+
+
+def _parse_hex_rgb(hex_str: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
+    s = str(hex_str or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except ValueError:
+            pass
+    return default
+
+
+def _blend_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return (
+        int(round(c1[0] * (1.0 - t) + c2[0] * t)),
+        int(round(c1[1] * (1.0 - t) + c2[1] * t)),
+        int(round(c1[2] * (1.0 - t) + c2[2] * t)),
+    )
+
+
+def _resolve_theme_palette(primary_hex: str = "", bg_hex: str = "") -> dict[str, tuple]:
+    """Derive cohesive video overlay & card colors from the trip's themeColor / backgroundColor."""
+    base_primary = _parse_hex_rgb(primary_hex, (46, 58, 86))
+    base_bg = _parse_hex_rgb(bg_hex, (245, 240, 232))
+    # Deep cinematic surface tinted by trip primary color
+    deep_bg = _blend_rgb(base_primary, (12, 14, 20), 0.72)
+    card_surface = _blend_rgb(base_primary, (18, 20, 28), 0.58)
+    # Bright luminous accent derived from primary mixed toward warm light
+    accent = _blend_rgb(base_primary, (255, 224, 152), 0.62)
+    text_light = _blend_rgb(base_bg, (255, 255, 255), 0.78)
+    return {
+        "deep_bg": deep_bg,
+        "card_surface_rgba": (*card_surface, 224),
+        "pill_rgba": (*_blend_rgb(base_primary, (10, 12, 18), 0.68), 198),
+        "accent_rgba": (*accent, 245),
+        "accent_rgb": accent,
+        "text_rgba": (*text_light, 252),
+        "subtext_rgba": (*_blend_rgb(text_light, (185, 195, 210), 0.5), 225),
+    }
 
 
 def _load_font(font_path: Optional[Path], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -184,9 +227,12 @@ def _build_video_subclip(
     target_w: int,
     target_h: int,
     cleanup_clips: list,
-) -> VideoClip:
-    """Trim and frame a video clip to 1080x1920 without spawning an audio reader."""
-    raw = VideoFileClip(str(item.file_path), audio=False)
+) -> tuple[VideoClip, Optional[object]]:
+    """Trim and frame a video clip to 1080x1920, preserving optional original audio for ducking."""
+    try:
+        raw = VideoFileClip(str(item.file_path), audio=True)
+    except Exception:
+        raw = VideoFileClip(str(item.file_path), audio=False)
     cleanup_clips.append(raw)
     raw_dur = max(0.1, float(raw.duration or 0.1))
     start = max(0.0, min(edl_clip.start_sec, max(0.0, raw_dur - 0.5)))
@@ -195,6 +241,20 @@ def _build_video_subclip(
         start = 0.0
         end = raw_dur
     sub = raw.subclipped(start, end)
+    extracted_audio = None
+    if getattr(sub, "audio", None) is not None:
+        try:
+            a_dur = min(edl_clip.duration_sec, float(sub.audio.duration or edl_clip.duration_sec))
+            if a_dur > 0.05:
+                fade_d = min(0.15, a_dur * 0.25)
+                vid_audio = sub.audio.subclipped(0, a_dur).with_effects(
+                    [MultiplyVolume(0.85), AudioFadeIn(fade_d), AudioFadeOut(fade_d)]
+                )
+                cleanup_clips.append(vid_audio)
+                extracted_audio = vid_audio
+        except Exception:
+            extracted_audio = None
+    sub = sub.without_audio()
     if sub.duration < edl_clip.duration_sec - 0.05:
         sub = sub.with_effects([Loop(duration=edl_clip.duration_sec)])
     sub = sub.with_duration(edl_clip.duration_sec)
@@ -208,7 +268,7 @@ def _build_video_subclip(
             bg_color=(14, 14, 18),
         ).with_duration(edl_clip.duration_sec)
         cleanup_clips.append(comp)
-        return comp
+        return comp, extracted_audio
 
     scale = max(target_w / max(sub.w, 1), target_h / max(sub.h, 1))
     resized = sub.resized(scale)
@@ -218,7 +278,7 @@ def _build_video_subclip(
         edl_clip.duration_sec
     )
     cleanup_clips.append(cropped)
-    return cropped
+    return cropped, extracted_audio
 
 
 def _wrap_text_lines(
@@ -253,8 +313,10 @@ def _make_title_overlay(
     target_h: int,
     font_path: Optional[Path],
     duration: float = 2.4,
+    palette: Optional[dict] = None,
 ) -> ImageClip:
     """Render an intro title + subtitle overlay using Pillow RGBA with safe wrapping."""
+    pal = palette or _resolve_theme_palette()
     img = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
@@ -267,19 +329,25 @@ def _make_title_overlay(
 
     band_h = 120 + len(title_lines) * 78 + len(sub_lines) * 48
     band_top = (target_h - band_h) // 2
-    draw.rectangle([(60, band_top), (target_w - 60, band_top + band_h)], fill=(10, 12, 18, 165))
+    draw.rounded_rectangle(
+        [(60, band_top), (target_w - 60, band_top + band_h)],
+        radius=28,
+        fill=pal["pill_rgba"],
+        outline=pal["accent_rgba"],
+        width=2,
+    )
 
     y = band_top + 52
     for ln in title_lines:
         bb = draw.textbbox((0, 0), ln, font=title_font)
-        draw.text(((target_w - (bb[2] - bb[0])) // 2, y), ln, font=title_font, fill=(255, 255, 255, 255))
+        draw.text(((target_w - (bb[2] - bb[0])) // 2, y), ln, font=title_font, fill=pal["text_rgba"])
         y += 78
 
     if sub_lines:
         y += 10
         for ln in sub_lines:
             bb = draw.textbbox((0, 0), ln, font=sub_font)
-            draw.text(((target_w - (bb[2] - bb[0])) // 2, y), ln, font=sub_font, fill=(220, 230, 245, 240))
+            draw.text(((target_w - (bb[2] - bb[0])) // 2, y), ln, font=sub_font, fill=pal["subtext_rgba"])
             y += 48
 
     return (
@@ -295,8 +363,10 @@ def _make_landmark_badge(
     font_path: Optional[Path],
     duration: float,
     start_time: float,
+    palette: Optional[dict] = None,
 ) -> ImageClip:
     """Render a minimal corner pill badge with a vector dot marker (no emoji tofu)."""
+    pal = palette or _resolve_theme_palette()
     font = _load_font(font_path, 34)
     label_text = landmark.strip()
     dummy = Image.new("RGBA", (10, 10))
@@ -310,18 +380,294 @@ def _make_landmark_badge(
     box_h = th + pad_y * 2
     img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=24, fill=(15, 20, 30, 185))
+    draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=24, fill=pal["pill_rgba"])
     dot_r = 6
     dot_cy = box_h // 2
     dot_cx = pad_x + dot_r
-    draw.ellipse([(dot_cx - dot_r, dot_cy - dot_r), (dot_cx + dot_r, dot_cy + dot_r)], fill=(255, 195, 90, 245))
-    draw.text((pad_x + dot_space, pad_y - 2), label_text, font=font, fill=(255, 255, 255, 245))
+    draw.ellipse([(dot_cx - dot_r, dot_cy - dot_r), (dot_cx + dot_r, dot_cy + dot_r)], fill=pal["accent_rgba"])
+    draw.text((pad_x + dot_space, pad_y - 2), label_text, font=font, fill=pal["text_rgba"])
 
     return (
         ImageClip(np.asarray(img, dtype=np.uint8))
         .with_start(start_time)
         .with_duration(duration)
         .with_position((48, 120))
+        .with_effects([FadeIn(0.25), FadeOut(0.25)])
+    )
+
+
+def _make_award_badge(
+    award_text: str,
+    target_w: int,
+    font_path: Optional[Path],
+    duration: float,
+    start_time: float,
+    palette: Optional[dict] = None,
+) -> ImageClip:
+    """Render a theme-coordinated mission award pill badge at top-right."""
+    pal = palette or _resolve_theme_palette()
+    font = _load_font(font_path, 30)
+    label_text = f"任務大賞｜{award_text.strip()}"
+    dummy = Image.new("RGBA", (10, 10))
+    d = ImageDraw.Draw(dummy)
+    bbox = d.textbbox((0, 0), label_text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+    pad_x, pad_y = 24, 14
+    box_w = min(target_w - 96, tw + pad_x * 2)
+    box_h = th + pad_y * 2
+    img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle(
+        [(0, 0), (box_w - 1, box_h - 1)],
+        radius=22,
+        fill=pal["pill_rgba"],
+        outline=pal["accent_rgba"],
+        width=2,
+    )
+    draw.text((pad_x, pad_y - 2), label_text, font=font, fill=pal["accent_rgba"])
+
+    pos_x = max(48, target_w - 48 - box_w)
+    return (
+        ImageClip(np.asarray(img, dtype=np.uint8))
+        .with_start(start_time)
+        .with_duration(duration)
+        .with_position((pos_x, 196))
+        .with_effects([FadeIn(0.25), FadeOut(0.25)])
+    )
+
+
+def _cover_resize_blurred(img_path: Path, target_w: int, target_h: int, darken: float = 0.42) -> Image.Image:
+    with Image.open(img_path) as raw:
+        im = ImageOps.exif_transpose(raw).convert("RGB")
+    sw, sh = im.size
+    scale = max(target_w / max(sw, 1), target_h / max(sh, 1))
+    nw, nh = max(target_w, int(round(sw * scale))), max(target_h, int(round(sh * scale)))
+    im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+    left = (nw - target_w) // 2
+    top = (nh - target_h) // 2
+    im = im.crop((left, top, left + target_w, top + target_h))
+    im = im.filter(ImageFilter.GaussianBlur(radius=14))
+    arr = (np.asarray(im, dtype=np.float32) * darken).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def _make_story_card_clip(
+    card: StoryCard,
+    target_w: int,
+    target_h: int,
+    font_path: Optional[Path],
+    palette: Optional[dict] = None,
+) -> VideoClip:
+    """Render a standalone 1080x1920 memory card (multi-quote or menu-photo card) with NO corner tag and NO speaker names."""
+    pal = palette or _resolve_theme_palette()
+    is_menu = card.card_type == "menu"
+
+    if is_menu and card.background_image_path and Path(card.background_image_path).is_file():
+        try:
+            img = _cover_resize_blurred(Path(card.background_image_path), target_w, target_h, darken=0.45)
+        except Exception:
+            img = Image.new("RGB", (target_w, target_h), pal["deep_bg"])
+    else:
+        img = Image.new("RGB", (target_w, target_h), pal["deep_bg"])
+
+    overlay = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    head_font = _load_font(font_path, 50)
+    body_font = _load_font(font_path, 40)
+    sub_font = _load_font(font_path, 30)
+
+    card_margin_x = 76
+    inner_pad_x = 56
+    max_text_w = target_w - (card_margin_x + inner_pad_x) * 2
+
+    if not is_menu:
+        # Multi-quote memory card (>= 3 text-only quotes, no heading, no speaker names, no tag)
+        quote_items = [str(x).strip() for x in (card.items or []) if str(x).strip()]
+        if not quote_items and card.body:
+            quote_items = [ln.strip() for ln in card.body.splitlines() if ln.strip()]
+        wrapped_blocks = [
+            _wrap_text_lines(draw, f"「{q}」", body_font, max_text_w, max_lines=2)
+            for q in quote_items[:5]
+        ]
+        block_gap = 34
+        line_h = 56
+        content_h = sum(len(b) * line_h for b in wrapped_blocks) + max(0, len(wrapped_blocks) - 1) * block_gap
+        card_h = min(target_h - 280, content_h + 128)
+        card_top = (target_h - card_h) // 2
+        draw.rounded_rectangle(
+            [(card_margin_x, card_top), (target_w - card_margin_x, card_top + card_h)],
+            radius=34,
+            fill=pal["card_surface_rgba"],
+            outline=pal["accent_rgba"],
+            width=3,
+        )
+        y = card_top + 64
+        for idx_b, block in enumerate(wrapped_blocks):
+            for ln in block:
+                draw.text((card_margin_x + inner_pad_x, y), ln, font=body_font, fill=pal["text_rgba"])
+                y += line_h
+            if idx_b < len(wrapped_blocks) - 1:
+                y += block_gap // 2
+                draw.line(
+                    [(card_margin_x + inner_pad_x, y), (target_w - card_margin_x - inner_pad_x, y)],
+                    fill=(pal["accent_rgb"][0], pal["accent_rgb"][1], pal["accent_rgb"][2], 70),
+                    width=2,
+                )
+                y += block_gap // 2
+    else:
+        # Menu highlight card over blurred menu photo (no top-left tag)
+        head_lines = _wrap_text_lines(draw, card.heading or "美食精選", head_font, max_text_w, max_lines=2)
+        body_lines = _wrap_text_lines(draw, card.body, body_font, max_text_w, max_lines=5)
+        sub_lines = _wrap_text_lines(draw, card.subtext, sub_font, max_text_w, max_lines=2) if card.subtext else []
+        content_h = len(head_lines) * 64 + 28 + len(body_lines) * 56 + (24 + len(sub_lines) * 42 if sub_lines else 0)
+        card_h = min(target_h - 320, content_h + 120)
+        card_top = (target_h - card_h) // 2
+        draw.rounded_rectangle(
+            [(card_margin_x, card_top), (target_w - card_margin_x, card_top + card_h)],
+            radius=34,
+            fill=(pal["card_surface_rgba"][0], pal["card_surface_rgba"][1], pal["card_surface_rgba"][2], 205),
+            outline=pal["accent_rgba"],
+            width=3,
+        )
+        y = card_top + 58
+        for ln in head_lines:
+            draw.text((card_margin_x + inner_pad_x, y), ln, font=head_font, fill=pal["accent_rgba"])
+            y += 64
+        y += 22
+        for ln in body_lines:
+            draw.text((card_margin_x + inner_pad_x, y), ln, font=body_font, fill=pal["text_rgba"])
+            y += 56
+        if sub_lines:
+            y += 20
+            for ln in sub_lines:
+                draw.text((card_margin_x + inner_pad_x, y), ln, font=sub_font, fill=pal["subtext_rgba"])
+                y += 42
+
+    composed = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    dur = max(2.0, float(card.duration_sec or 2.6))
+    return (
+        ImageClip(np.asarray(composed, dtype=np.uint8))
+        .with_duration(dur)
+        .with_effects([FadeIn(0.3), FadeOut(0.3)])
+    )
+
+
+def _make_map_transition_clip(
+    transition: MapTransition,
+    handdrawn_map_path: Path,
+    bounds: dict[str, float],
+    target_w: int,
+    target_h: int,
+    font_path: Optional[Path],
+    palette: Optional[dict] = None,
+) -> VideoClip:
+    """Render a 1.8s animated route transition on the trip's handdrawn map."""
+    pal = palette or _resolve_theme_palette()
+    with Image.open(handdrawn_map_path) as raw_map:
+        map_img = raw_map.convert("RGB")
+    mw, mh = map_img.size
+
+    west, east = float(bounds["west"]), float(bounds["east"])
+    south, north = float(bounds["south"]), float(bounds["north"])
+    lon_span = max(east - west, 1e-6)
+    lat_span = max(north - south, 1e-6)
+
+    def _geo_to_px(lat: float, lng: float) -> tuple[float, float]:
+        px = ((lng - west) / lon_span) * mw
+        py = ((north - lat) / lat_span) * mh
+        return (min(max(px, 0.0), mw - 1.0), min(max(py, 0.0), mh - 1.0))
+
+    x1_m, y1_m = _geo_to_px(transition.from_lat, transition.from_lng)
+    x2_m, y2_m = _geo_to_px(transition.to_lat, transition.to_lng)
+
+    # Compute portrait crop window covering both points with generous padding
+    aspect = target_w / max(target_h, 1)
+    dx = abs(x2_m - x1_m)
+    dy = abs(y2_m - y1_m)
+    crop_w = max(dx * 2.1, mw * 0.36)
+    crop_h = max(dy * 2.1, crop_w / aspect)
+    crop_w = max(crop_w, crop_h * aspect)
+    if crop_w > mw:
+        crop_w = float(mw)
+        crop_h = min(float(mh), crop_w / aspect)
+    if crop_h > mh:
+        crop_h = float(mh)
+        crop_w = min(float(mw), crop_h * aspect)
+
+    cx = (x1_m + x2_m) / 2.0
+    cy = (y1_m + y2_m) / 2.0
+    left = min(max(cx - crop_w / 2.0, 0.0), max(0.0, mw - crop_w))
+    top = min(max(cy - crop_h / 2.0, 0.0), max(0.0, mh - crop_h))
+
+    cropped = map_img.crop((int(left), int(top), int(left + crop_w), int(top + crop_h)))
+    base_canvas = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    # Subtle darken for crisp route contrast
+    base_arr = (np.asarray(base_canvas, dtype=np.float32) * 0.86).astype(np.uint8)
+    base_rgba = Image.fromarray(base_arr, mode="RGB").convert("RGBA")
+
+    sx = target_w / max(crop_w, 1.0)
+    sy = target_h / max(crop_h, 1.0)
+    p1 = ((x1_m - left) * sx, (y1_m - top) * sy)
+    p2 = ((x2_m - left) * sx, (y2_m - top) * sy)
+
+    # Pre-render static bottom route label pill
+    label_font = _load_font(font_path, 34)
+    if transition.from_label and transition.to_label and transition.from_label != transition.to_label:
+        route_text = f"{transition.from_label} ➔ {transition.to_label} · {transition.distance_km:.0f} km"
+    elif transition.to_label:
+        route_text = f"前往 {transition.to_label} · {transition.distance_km:.0f} km"
+    else:
+        route_text = f"旅途移動 · {transition.distance_km:.0f} km"
+
+    static_layer = base_rgba.copy()
+    sdraw = ImageDraw.Draw(static_layer)
+    bb = sdraw.textbbox((0, 0), route_text, font=label_font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    pad_x, pad_y = 34, 18
+    box_w = min(target_w - 80, tw + pad_x * 2)
+    box_h = th + pad_y * 2
+    bx = (target_w - box_w) // 2
+    by = target_h - 240 - box_h
+    sdraw.rounded_rectangle(
+        [(bx, by), (bx + box_w, by + box_h)],
+        radius=24,
+        fill=pal["pill_rgba"],
+        outline=pal["accent_rgba"],
+        width=2,
+    )
+    sdraw.text((bx + (box_w - tw) // 2, by + pad_y - 2), route_text, font=label_font, fill=pal["text_rgba"])
+
+    dur = max(1.2, float(transition.duration_sec or 1.8))
+    accent_rgb = pal["accent_rgb"]
+
+    def _make_frame(t: float) -> np.ndarray:
+        raw_p = min(max((t - 0.15) / max(dur - 0.35, 0.2), 0.0), 1.0)
+        prog = 0.5 - 0.5 * math.cos(math.pi * raw_p)
+        frame = static_layer.copy()
+        draw = ImageDraw.Draw(frame)
+
+        cur_x = p1[0] + (p2[0] - p1[0]) * prog
+        cur_y = p1[1] + (p2[1] - p1[1]) * prog
+
+        # Subtle full preview track + bright progressive active track
+        draw.line([p1, p2], fill=(255, 255, 255, 95), width=6)
+        draw.line([p1, (cur_x, cur_y)], fill=(*accent_rgb, 245), width=10)
+
+        # Start marker (A)
+        draw.ellipse([(p1[0] - 13, p1[1] - 13), (p1[0] + 13, p1[1] + 13)], fill=(255, 255, 255, 240), outline=(*accent_rgb, 255), width=4)
+        # Destination marker (B)
+        end_r = 16 if prog >= 0.95 else 11
+        draw.ellipse([(p2[0] - end_r, p2[1] - end_r), (p2[0] + end_r, p2[1] + end_r)], fill=(*accent_rgb, 235), outline=(255, 255, 255, 245), width=3)
+        # Moving glowing head
+        draw.ellipse([(cur_x - 20, cur_y - 20), (cur_x + 20, cur_y + 20)], fill=(*accent_rgb, 95))
+        draw.ellipse([(cur_x - 11, cur_y - 11), (cur_x + 11, cur_y + 11)], fill=(255, 255, 255, 255))
+
+        return np.asarray(frame.convert("RGB"), dtype=np.uint8)
+
+    return (
+        VideoClip(_make_frame, duration=dur)
         .with_effects([FadeIn(0.25), FadeOut(0.25)])
     )
 
@@ -333,13 +679,15 @@ def _make_caption_overlay(
     font_path: Optional[Path],
     duration: float,
     start_time: float,
+    palette: Optional[dict] = None,
 ) -> ImageClip:
     """Render a sleek bottom quote caption bar using Pillow RGBA."""
+    pal = palette or _resolve_theme_palette()
     font = _load_font(font_path, 38)
     max_text_w = target_w - 160
     dummy = Image.new("RGBA", (10, 10))
     d = ImageDraw.Draw(dummy)
-    lines = _wrap_text_lines(d, caption_text, font, max_text_w, max_lines=2)
+    lines = _wrap_text_lines(d, caption_text, font, max_text_w, max_lines=3)
 
     line_heights = []
     line_widths = []
@@ -355,12 +703,12 @@ def _make_caption_overlay(
 
     img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=22, fill=(10, 14, 22, 188))
+    draw.rounded_rectangle([(0, 0), (box_w - 1, box_h - 1)], radius=22, fill=pal["pill_rgba"], outline=pal["accent_rgba"], width=1)
 
     y = pad_y - 2
     for ln, lw, lh in zip(lines, line_widths, line_heights):
         x = (box_w - lw) // 2
-        draw.text((x, y), ln, font=font, fill=(255, 255, 255, 248))
+        draw.text((x, y), ln, font=font, fill=pal["text_rgba"])
         y += lh + line_gap
 
     pos_x = (target_w - box_w) // 2
@@ -448,6 +796,43 @@ def _prepare_bgm_audio(
     return audio_clip
 
 
+def _apply_bgm_ducking(bgm_clip, duck_intervals: list[tuple[float, float]], duck_level: float = 0.28, ramp_sec: float = 0.2):
+    """Smoothly duck BGM volume during video segments that carry original ambient audio."""
+    if not duck_intervals:
+        return bgm_clip
+
+    def _duck_transform(get_frame, t):
+        frame = get_frame(t)
+        if np.ndim(t) == 0:
+            ts = np.array([float(t)], dtype=np.float64)
+            scalar = True
+        else:
+            ts = np.asarray(t, dtype=np.float64)
+            scalar = False
+        gain = np.ones_like(ts, dtype=np.float64)
+        for start_t, end_t in duck_intervals:
+            in_core = (ts >= start_t) & (ts <= end_t)
+            gain = np.where(in_core, np.minimum(gain, duck_level), gain)
+            if ramp_sec > 0:
+                fade_in_mask = (ts >= start_t - ramp_sec) & (ts < start_t)
+                if np.any(fade_in_mask):
+                    alpha = (ts - (start_t - ramp_sec)) / ramp_sec
+                    ramp_g = 1.0 - (1.0 - duck_level) * np.clip(alpha, 0.0, 1.0)
+                    gain = np.where(fade_in_mask, np.minimum(gain, ramp_g), gain)
+                fade_out_mask = (ts > end_t) & (ts <= end_t + ramp_sec)
+                if np.any(fade_out_mask):
+                    alpha = (ts - end_t) / ramp_sec
+                    ramp_g = duck_level + (1.0 - duck_level) * np.clip(alpha, 0.0, 1.0)
+                    gain = np.where(fade_out_mask, np.minimum(gain, ramp_g), gain)
+        if scalar:
+            return frame * float(gain[0])
+        if frame.ndim == 2:
+            return frame * gain[:, None]
+        return frame * gain
+
+    return bgm_clip.transform(_duck_transform)
+
+
 def render_highlight_video(
     edl: EditDecisionList,
     media_map: dict[str, MediaItem],
@@ -458,22 +843,73 @@ def render_highlight_video(
     target_h: int = 1920,
     fps: int = 30,
     font_path: Optional[Path] = None,
+    theme_primary_color: str = "",
+    theme_bg_color: str = "",
+    handdrawn_map_path: Optional[Path] = None,
+    handdrawn_map_bounds: Optional[dict[str, float]] = None,
 ) -> float:
-    """Stage 5: Render the final 1080x1920 highlight video with overlays, BGM, and safe cleanup."""
+    """Stage 5: Render the final 1080x1920 highlight video with trip theme colors, story cards, map transitions, award badges, and ducked BGM."""
+    palette = _resolve_theme_palette(theme_primary_color, theme_bg_color)
     cleanup_clips: list = []
     video_clips: list[VideoClip] = []
     landmark_overlays: list[ImageClip] = []
+    award_overlays: list[ImageClip] = []
     caption_overlays: list[ImageClip] = []
+    video_audio_tracks: list = []
+    duck_intervals: list[tuple[float, float]] = []
+
+    cards_by_index: dict[int, list[StoryCard]] = {}
+    for card in (edl.story_cards or []):
+        cards_by_index.setdefault(int(card.after_clip_index), []).append(card)
+
+    maps_by_index: dict[int, list[MapTransition]] = {}
+    has_valid_map = bool(
+        handdrawn_map_path and Path(handdrawn_map_path).is_file() and handdrawn_map_bounds
+    )
+    if has_valid_map:
+        for mt in (edl.map_transitions or []):
+            maps_by_index.setdefault(int(mt.after_clip_index), []).append(mt)
 
     try:
         current_time = 0.0
+
+        def _append_interludes_at(idx_key: int) -> None:
+            nonlocal current_time
+            for mt in maps_by_index.get(idx_key, []):
+                map_clip = _make_map_transition_clip(
+                    mt,
+                    handdrawn_map_path=Path(handdrawn_map_path),
+                    bounds=handdrawn_map_bounds,
+                    target_w=target_w,
+                    target_h=target_h,
+                    font_path=font_path,
+                    palette=palette,
+                )
+                video_clips.append(map_clip)
+                cleanup_clips.append(map_clip)
+                current_time += float(map_clip.duration)
+            for card in cards_by_index.get(idx_key, []):
+                card_clip = _make_story_card_clip(card, target_w, target_h, font_path, palette=palette)
+                video_clips.append(card_clip)
+                cleanup_clips.append(card_clip)
+                current_time += float(card_clip.duration)
+
+        _append_interludes_at(0)
+
+        valid_clip_idx = 0
         for edl_clip in edl.clips:
             item = media_map.get(edl_clip.media_id)
             if item is None:
                 continue
+            valid_clip_idx += 1
             feat = features_map.get(item.media_id)
             if item.media_type == "video":
-                clip = _build_video_subclip(item, edl_clip, target_w, target_h, cleanup_clips)
+                clip, vid_audio = _build_video_subclip(item, edl_clip, target_w, target_h, cleanup_clips)
+                if vid_audio is not None:
+                    positioned_audio = vid_audio.with_start(current_time)
+                    cleanup_clips.append(positioned_audio)
+                    video_audio_tracks.append(positioned_audio)
+                    duck_intervals.append((current_time, current_time + float(vid_audio.duration)))
             else:
                 clip = _build_ken_burns_photo_clip(item, edl_clip, feat, target_w, target_h)
                 cleanup_clips.append(clip)
@@ -486,9 +922,21 @@ def render_highlight_video(
                     font_path=font_path,
                     duration=edl_clip.duration_sec,
                     start_time=current_time,
+                    palette=palette,
                 )
                 landmark_overlays.append(badge)
                 cleanup_clips.append(badge)
+            if edl_clip.award_badge:
+                award = _make_award_badge(
+                    edl_clip.award_badge,
+                    target_w=target_w,
+                    font_path=font_path,
+                    duration=edl_clip.duration_sec,
+                    start_time=current_time,
+                    palette=palette,
+                )
+                award_overlays.append(award)
+                cleanup_clips.append(award)
             if edl_clip.caption_text:
                 cap = _make_caption_overlay(
                     edl_clip.caption_text,
@@ -497,10 +945,17 @@ def render_highlight_video(
                     font_path=font_path,
                     duration=edl_clip.duration_sec,
                     start_time=current_time,
+                    palette=palette,
                 )
                 caption_overlays.append(cap)
                 cleanup_clips.append(cap)
             current_time += edl_clip.duration_sec
+            _append_interludes_at(valid_clip_idx)
+
+        # Append any interludes whose after_clip_index exceeded valid_clip_idx
+        extra_keys = sorted((set(cards_by_index.keys()) | set(maps_by_index.keys())) - set(range(0, valid_clip_idx + 1)))
+        for idx_key in extra_keys:
+            _append_interludes_at(idx_key)
 
         if not video_clips:
             raise ValueError("No valid clips available to render highlight video.")
@@ -519,17 +974,19 @@ def render_highlight_video(
                 target_h=target_h,
                 font_path=font_path,
                 duration=intro_dur,
+                palette=palette,
             )
             layers.append(title_clip)
             cleanup_clips.append(title_clip)
         layers.extend(landmark_overlays)
+        layers.extend(award_overlays)
         layers.extend(caption_overlays)
 
         music_credit = audio_plan.music_credit if audio_plan else ""
-        if total_duration >= 2.0 and (edl.credits or music_credit):
+        if total_duration >= 2.0 and music_credit:
             outro_dur = min(2.4, total_duration * 0.3)
             outro_clip = _make_outro_overlay(
-                edl.credits,
+                [],
                 music_credit=music_credit,
                 target_w=target_w,
                 target_h=target_h,
@@ -546,7 +1003,19 @@ def render_highlight_video(
 
         audio_clip = None
         if audio_plan and audio_plan.music_path.exists():
-            audio_clip = _prepare_bgm_audio(audio_plan, total_duration, cleanup_clips)
+            bgm_audio = _prepare_bgm_audio(audio_plan, total_duration, cleanup_clips)
+            if video_audio_tracks:
+                ducked_bgm = _apply_bgm_ducking(bgm_audio, duck_intervals)
+                cleanup_clips.append(ducked_bgm)
+                audio_clip = CompositeAudioClip([ducked_bgm, *video_audio_tracks]).with_duration(total_duration)
+                cleanup_clips.append(audio_clip)
+            else:
+                audio_clip = bgm_audio
+        elif video_audio_tracks:
+            audio_clip = CompositeAudioClip(video_audio_tracks).with_duration(total_duration)
+            cleanup_clips.append(audio_clip)
+
+        if audio_clip is not None:
             final_video = final_video.with_audio(audio_clip)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)

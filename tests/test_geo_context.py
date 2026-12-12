@@ -181,7 +181,7 @@ def test_local_director_covers_clusters_and_respects_no_captions(tmp_path: Path)
         next(m.cluster_id for m in items if m.media_id == c.media_id) for c in edl_with_cap.clips
     }
     assert chosen_clusters == {"stop_01", "stop_02", "stop_03"}
-    assert any(c.caption_text for c in edl_with_cap.clips)
+    assert any(c.caption_text for c in edl_with_cap.clips) or len(edl_with_cap.story_cards) > 0
 
     edl_no_cap = director.direct(
         candidates=items,
@@ -193,3 +193,4 @@ def test_local_director_covers_clusters_and_respects_no_captions(tmp_path: Path)
         enable_captions=False,
     )
     assert all(c.caption_text is None for c in edl_no_cap.clips)
+    assert len(edl_no_cap.story_cards) == 0

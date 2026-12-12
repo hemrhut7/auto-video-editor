@@ -6,8 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from ..models import MediaItem, PipelineReport, QuoteEntry
+from ..models import MediaItem, MenuHighlightEntry, PipelineReport, QuoteEntry
 from .loader import LocalFolderSource, MediaSource
+
+HIGHLIGHT_STATE_DOC_ID = "_state"
+MAX_TRIP_STORY_SUMMARY_CHARS = 800
+MAX_PAST_TITLES = 15
 
 
 def _extract_date_key(doc: dict[str, Any]) -> str:
@@ -22,24 +26,103 @@ def _extract_date_key(doc: dict[str, Any]) -> str:
     return ""
 
 
+def _matches_date_scope(
+    dk: str,
+    date_keys: set[str],
+    *,
+    incremental: bool = False,
+    upper_bound_date: str = "",
+) -> bool:
+    if incremental:
+        if upper_bound_date and dk and dk > upper_bound_date:
+            return False
+        return True
+    if date_keys and dk not in date_keys:
+        return False
+    return True
+
+
+def _extract_mission_award_map(ms: dict[str, Any]) -> dict[str, tuple[int, str]]:
+    """Build author -> (rank, awardTitle) map for settled Top 3 mission winners."""
+    awards: dict[str, tuple[int, str]] = {}
+    settlement = ms.get("settlement")
+    if not isinstance(settlement, dict):
+        return awards
+    for entry in settlement.get("ranking") or []:
+        if not isinstance(entry, dict):
+            continue
+        rank = entry.get("rank")
+        if not isinstance(rank, int) or rank < 1 or rank > 3:
+            continue
+        author = str(entry.get("author") or "").strip()
+        award_title = str(entry.get("awardTitle") or "").strip()
+        if author and award_title and author not in awards:
+            awards[author] = (rank, award_title)
+    return awards
+
+
 def _collect_storage_entries(
     quotes_docs: list[dict[str, Any]],
     missions_docs: list[dict[str, Any]],
     date_keys: set[str],
+    *,
+    consumed_storage_paths: Optional[set[str]] = None,
+    consumed_quote_ids: Optional[set[str]] = None,
+    consumed_menu_ids: Optional[set[str]] = None,
+    menus_docs: Optional[list[dict[str, Any]]] = None,
+    incremental: bool = False,
+    upper_bound_date: str = "",
 ) -> tuple[list[dict[str, Any]], list[QuoteEntry]]:
     """
-    Collect internal GCS storagePath entries and QuoteEntry objects for target date_keys.
+    Collect internal GCS storagePath entries and QuoteEntry objects for target scope.
     Strictly enforces storagePath-only internal downloads (never public URLs) and
     never exposes recorder/authorTag for anonymous quotes.
     """
+    media_entries, quotes_out, _menus_out = _collect_trip_highlight_inputs(
+        quotes_docs=quotes_docs,
+        missions_docs=missions_docs,
+        menus_docs=menus_docs or [],
+        date_keys=date_keys,
+        consumed_storage_paths=consumed_storage_paths,
+        consumed_quote_ids=consumed_quote_ids,
+        consumed_menu_ids=consumed_menu_ids,
+        incremental=incremental,
+        upper_bound_date=upper_bound_date,
+    )
+    return media_entries, quotes_out
+
+
+def _collect_trip_highlight_inputs(
+    quotes_docs: list[dict[str, Any]],
+    missions_docs: list[dict[str, Any]],
+    menus_docs: list[dict[str, Any]],
+    date_keys: set[str],
+    *,
+    consumed_storage_paths: Optional[set[str]] = None,
+    consumed_quote_ids: Optional[set[str]] = None,
+    consumed_menu_ids: Optional[set[str]] = None,
+    incremental: bool = False,
+    upper_bound_date: str = "",
+) -> tuple[list[dict[str, Any]], list[QuoteEntry], list[MenuHighlightEntry]]:
+    """
+    Collect unconsumed GCS storagePath entries, QuoteEntry objects, and MenuHighlightEntry objects.
+    When incremental=True, pulls all items up to upper_bound_date not yet in consumed_* sets
+    so post-run uploads on prior days are automatically included in the next highlight.
+    """
+    consumed_paths = consumed_storage_paths or set()
+    consumed_quotes = consumed_quote_ids or set()
+    consumed_menus = consumed_menu_ids or set()
+
     media_entries: list[dict[str, Any]] = []
     quotes_out: list[QuoteEntry] = []
+    menus_out: list[MenuHighlightEntry] = []
     seen_paths: set[str] = set()
 
     for q in quotes_docs:
         dk = _extract_date_key(q)
-        if date_keys and dk not in date_keys:
+        if not _matches_date_scope(dk, date_keys, incremental=incremental, upper_bound_date=upper_bound_date):
             continue
+        qid = str(q.get("id") or "").strip()
         is_anon = bool(q.get("isAnonymous"))
         speaker = "" if is_anon else str(q.get("speaker") or q.get("recorder") or "").strip()
         text = str(q.get("text") or "").strip()
@@ -51,7 +134,7 @@ def _collect_storage_entries(
             if not isinstance(m, dict):
                 continue
             sp = str(m.get("storagePath") or "").strip()
-            if not sp or sp in seen_paths:
+            if not sp or sp in seen_paths or (incremental and sp in consumed_paths):
                 continue
             seen_paths.add(sp)
             local_name = Path(sp).name
@@ -63,13 +146,14 @@ def _collect_storage_entries(
                     "lat": lat,
                     "lng": lng,
                     "is_anonymous": is_anon,
+                    "created_at_ms": q.get("createdAtMs") if isinstance(q.get("createdAtMs"), (int, float)) else None,
                 }
             )
 
-        if text:
+        if text and not (incremental and qid and qid in consumed_quotes):
             quotes_out.append(
                 QuoteEntry(
-                    id=str(q.get("id") or ""),
+                    id=qid,
                     text=text,
                     speaker="" if is_anon else speaker,
                     isAnonymous=is_anon,
@@ -83,28 +167,141 @@ def _collect_storage_entries(
 
     for ms in missions_docs:
         dk = _extract_date_key(ms)
-        if date_keys and dk not in date_keys:
+        if not _matches_date_scope(dk, date_keys, incremental=incremental, upper_bound_date=upper_bound_date):
             continue
         spot_name = str(ms.get("spotName") or "").strip()
+        award_map = _extract_mission_award_map(ms)
         for sub in ms.get("submissions") or []:
             if not isinstance(sub, dict):
                 continue
             sp = str(sub.get("storagePath") or "").strip()
-            if not sp or sp in seen_paths:
+            if not sp or sp in seen_paths or (incremental and sp in consumed_paths):
                 continue
             seen_paths.add(sp)
+            uploader = str(sub.get("member") or sub.get("author") or "Traveler").strip() or "Traveler"
+            sub_rank = sub.get("rank") if isinstance(sub.get("rank"), int) and 1 <= sub.get("rank") <= 3 else None
+            sub_award = str(sub.get("aiAwardTitle") or "").strip() or None
+            if not sub_award and uploader in award_map:
+                sub_rank, sub_award = award_map[uploader]
             media_entries.append(
                 {
                     "storage_path": sp,
-                    "uploader": str(sub.get("member") or "Traveler").strip() or "Traveler",
+                    "uploader": uploader,
                     "lat": sub.get("lat") if isinstance(sub.get("lat"), (int, float)) else None,
                     "lng": sub.get("lng") if isinstance(sub.get("lng"), (int, float)) else None,
                     "spot_name": spot_name or None,
                     "is_anonymous": False,
+                    "award_title": sub_award,
+                    "award_rank": sub_rank,
+                    "created_at_ms": sub.get("createdAtMs") or ms.get("createdAtMs") or ms.get("startsAt"),
                 }
             )
 
-    return media_entries, quotes_out
+    for menu in menus_docs:
+        dk = _extract_date_key(menu)
+        if not _matches_date_scope(dk, date_keys, incremental=incremental, upper_bound_date=upper_bound_date):
+            continue
+        mid = str(menu.get("id") or "").strip()
+        if incremental and mid and mid in consumed_menus:
+            continue
+        must_try = [str(x).strip() for x in (menu.get("mustTry") or []) if str(x).strip()]
+        all_dishes = [str(x).strip() for x in (menu.get("allDishes") or []) if str(x).strip()]
+        summary = str(menu.get("summary") or "").strip()
+        rest_type = str(menu.get("restaurantType") or menu.get("title") or "").strip()
+        if not (rest_type or must_try or summary):
+            continue
+        menus_out.append(
+            MenuHighlightEntry(
+                id=mid,
+                title=str(menu.get("title") or rest_type).strip(),
+                restaurantType=rest_type,
+                summary=summary,
+                mustTry=must_try[:5],
+                allDishes=all_dishes[:8],
+                lat=menu.get("lat") if isinstance(menu.get("lat"), (int, float)) else None,
+                lng=menu.get("lng") if isinstance(menu.get("lng"), (int, float)) else None,
+                author=str(menu.get("author") or "").strip(),
+                date=dk,
+                createdAtMs=menu.get("createdAtMs") if isinstance(menu.get("createdAtMs"), int) else None,
+                storagePath=str(menu.get("storagePath") or "").strip(),
+                previewPath=str(menu.get("previewPath") or "").strip(),
+            )
+        )
+
+    return media_entries, quotes_out, menus_out
+
+
+def load_trip_visual_config(
+    db: Any,
+    storage_client: Any,
+    bucket_name: str,
+    trip_id: str,
+    temp_dir: Path,
+) -> dict[str, Any]:
+    """Load trip themeColors and optional handdrawnMap from /trips/{tripId}.serverConfig."""
+    out: dict[str, Any] = {
+        "theme_primary_color": "",
+        "theme_bg_color": "",
+        "handdrawn_map_path": None,
+        "handdrawn_map_bounds": None,
+    }
+    try:
+        snap = db.collection("trips").document(trip_id).get()
+        if not getattr(snap, "exists", False):
+            return out
+        srv = (snap.to_dict() or {}).get("serverConfig") or {}
+        if not isinstance(srv, dict):
+            return out
+        tc = srv.get("themeColors") or {}
+        if isinstance(tc, dict):
+            out["theme_primary_color"] = str(tc.get("primary") or "").strip()
+            out["theme_bg_color"] = str(tc.get("background") or "").strip()
+        hd = srv.get("handdrawnMap") or {}
+        if isinstance(hd, dict) and hd.get("storagePath") and isinstance(hd.get("bounds"), dict):
+            b = hd["bounds"]
+            if all(k in b for k in ("west", "east", "south", "north")):
+                dest = temp_dir / "handdrawn_map.webp"
+                bucket = storage_client.bucket(bucket_name)
+                blob = bucket.blob(str(hd["storagePath"]))
+                if blob.exists():
+                    blob.download_to_filename(str(dest))
+                    out["handdrawn_map_path"] = dest
+                    out["handdrawn_map_bounds"] = {
+                        "west": float(b["west"]),
+                        "east": float(b["east"]),
+                        "south": float(b["south"]),
+                        "north": float(b["north"]),
+                    }
+    except Exception as exc:
+        print(f"[load_trip_visual_config] skipped: {exc}")
+    return out
+
+
+def load_highlight_state(db: Any, trip_id: str) -> dict[str, Any]:
+    """Load persistent incremental highlight state from trips/{tripId}/dailyHighlights/_state."""
+    default_state = {
+        "consumedStoragePaths": [],
+        "consumedQuoteIds": [],
+        "consumedMenuIds": [],
+        "tripStorySummary": "",
+        "pastTitles": [],
+        "lastReadyAtMs": 0,
+    }
+    try:
+        snap = db.collection("trips").document(trip_id).collection("dailyHighlights").document(HIGHLIGHT_STATE_DOC_ID).get()
+        if not getattr(snap, "exists", False):
+            return default_state
+        data = snap.to_dict() or {}
+        return {
+            "consumedStoragePaths": [str(x) for x in (data.get("consumedStoragePaths") or []) if x],
+            "consumedQuoteIds": [str(x) for x in (data.get("consumedQuoteIds") or []) if x],
+            "consumedMenuIds": [str(x) for x in (data.get("consumedMenuIds") or []) if x],
+            "tripStorySummary": str(data.get("tripStorySummary") or "").strip()[:MAX_TRIP_STORY_SUMMARY_CHARS],
+            "pastTitles": [str(x).strip() for x in (data.get("pastTitles") or []) if str(x).strip()][-MAX_PAST_TITLES:],
+            "lastReadyAtMs": int(data.get("lastReadyAtMs") or 0),
+        }
+    except Exception:
+        return default_state
 
 
 class FirebaseMediaSource(MediaSource):
@@ -121,6 +318,11 @@ class FirebaseMediaSource(MediaSource):
         firestore_client: Any = None,
         storage_client: Any = None,
         max_workers: int = 8,
+        incremental: bool = False,
+        upper_bound_date: str = "",
+        consumed_storage_paths: Optional[set[str]] = None,
+        consumed_quote_ids: Optional[set[str]] = None,
+        consumed_menu_ids: Optional[set[str]] = None,
     ) -> None:
         self.trip_id = trip_id
         self.target_dates = [d.strip() for d in target_dates if d.strip()]
@@ -128,7 +330,16 @@ class FirebaseMediaSource(MediaSource):
         self._db = firestore_client
         self._storage = storage_client
         self.max_workers = max_workers
+        self.incremental = incremental
+        self.upper_bound_date = upper_bound_date or (self.target_dates[-1] if self.target_dates else "")
+        self.consumed_storage_paths: set[str] = set(consumed_storage_paths or set())
+        self.consumed_quote_ids: set[str] = set(consumed_quote_ids or set())
+        self.consumed_menu_ids: set[str] = set(consumed_menu_ids or set())
         self.extracted_quotes: list[QuoteEntry] = []
+        self.extracted_menus: list[MenuHighlightEntry] = []
+        self.scanned_storage_paths: list[str] = []
+        self.scanned_quote_ids: list[str] = []
+        self.scanned_menu_ids: list[str] = []
 
     def _get_clients(self) -> tuple[Any, Any]:
         if self._db is None:
@@ -146,11 +357,27 @@ class FirebaseMediaSource(MediaSource):
         trip_doc = db.collection("trips").document(self.trip_id)
         quotes_docs = [d.to_dict() | {"id": d.id} for d in trip_doc.collection("quotes").stream()]
         missions_docs = [d.to_dict() | {"id": d.id} for d in trip_doc.collection("missions").stream()]
+        try:
+            menus_docs = [d.to_dict() | {"id": d.id} for d in trip_doc.collection("aiMenus").stream()]
+        except Exception:
+            menus_docs = []
 
-        entries, quotes = _collect_storage_entries(
-            quotes_docs, missions_docs, set(self.target_dates)
+        entries, quotes, menus = _collect_trip_highlight_inputs(
+            quotes_docs=quotes_docs,
+            missions_docs=missions_docs,
+            menus_docs=menus_docs,
+            date_keys=set(self.target_dates),
+            consumed_storage_paths=self.consumed_storage_paths,
+            consumed_quote_ids=self.consumed_quote_ids,
+            consumed_menu_ids=self.consumed_menu_ids,
+            incremental=self.incremental,
+            upper_bound_date=self.upper_bound_date,
         )
         self.extracted_quotes = quotes
+        self.extracted_menus = menus
+        self.scanned_storage_paths = [e["storage_path"] for e in entries if e.get("storage_path")]
+        self.scanned_quote_ids = [q.id for q in quotes if q.id]
+        self.scanned_menu_ids = [m.id for m in menus if m.id]
         if not entries:
             return []
 
@@ -174,18 +401,43 @@ class FirebaseMediaSource(MediaSource):
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             list(pool.map(_download_one, enumerate(entries, start=1)))
 
+        # Download AI menu photos over GCP internal network for menu card backgrounds
+        if menus:
+            menus_dir = temp_dir / "gcs_menus"
+            menus_dir.mkdir(parents=True, exist_ok=True)
+            for idx, menu in enumerate(menus, start=1):
+                sp = menu.previewPath or menu.storagePath
+                if not sp:
+                    continue
+                try:
+                    dest = menus_dir / f"menu_{idx:03d}_{Path(sp).name}"
+                    blob = bucket.blob(sp)
+                    blob.download_to_filename(str(dest))
+                    menu.image_path = dest
+                except Exception:
+                    continue
+
         items = LocalFolderSource(raw_dir).load_media(temp_dir)
         for item in items:
             meta = meta_by_filename.get(item.file_path.name.lower())
             if not meta:
                 continue
             item.uploader = meta.get("uploader", item.uploader)
+            if item.captured_at is None and meta.get("created_at_ms"):
+                try:
+                    item.captured_at = datetime.fromtimestamp(float(meta["created_at_ms"]) / 1000.0)
+                except Exception:
+                    pass
             if item.lat is None and meta.get("lat") is not None:
                 item.lat = float(meta["lat"])
             if item.lng is None and meta.get("lng") is not None:
                 item.lng = float(meta["lng"])
             if not item.spot_name and meta.get("spot_name"):
                 item.spot_name = str(meta["spot_name"])
+            if meta.get("award_title"):
+                item.award_title = str(meta["award_title"])
+            if meta.get("award_rank") is not None:
+                item.award_rank = int(meta["award_rank"])
         return items
 
 
@@ -198,6 +450,8 @@ def resolve_pending_dates(
     col = db.collection("trips").document(trip_id).collection("dailyHighlights")
     pending: set[str] = {target_date}
     for doc in col.stream():
+        if getattr(doc, "id", "") == HIGHLIGHT_STATE_DOC_ID:
+            continue
         data = doc.to_dict() or {}
         if data.get("status") == "deferred":
             dk = str(data.get("dateKey") or doc.id).strip()
@@ -216,6 +470,10 @@ def publish_highlight_result(
     report: PipelineReport,
     title: str,
     subtitle: str,
+    *,
+    scanned_storage_paths: Optional[list[str]] = None,
+    scanned_quote_ids: Optional[list[str]] = None,
+    scanned_menu_ids: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Stage 6: Upload rendered highlight video to trips/{tripId}/highlights/{target_date}.mp4
@@ -244,16 +502,19 @@ def publish_highlight_result(
     blob.cache_control = "public, max-age=86400"
     blob.upload_from_filename(str(report.output_video_path), content_type="video/mp4")
 
+    final_title = (report.title or "").strip() or title
+    final_subtitle = (report.subtitle or "").strip() or subtitle
     doc_payload = {
         "dateKey": target_date,
         "coveredDates": covered_dates,
         "status": "ready",
-        "title": title,
-        "subtitle": subtitle,
+        "title": final_title,
+        "subtitle": final_subtitle,
         "storagePath": storage_path,
         "durationSec": report.actual_duration_sec,
         "targetDurationSec": report.target_duration_sec,
         "selectedClipCount": report.selected_clip_count,
+        "storyCardsCount": report.story_cards_count,
         "bgmUsed": report.music_used,
         "bgmArtist": report.music_artist,
         "bgmLicenseNote": report.music_license_note,
@@ -271,5 +532,30 @@ def publish_highlight_result(
                 {"status": "merged", "mergedInto": target_date, "updatedAtMs": now_ms},
                 merge=True,
             )
+
+    # Persist incremental consumed IDs and rolling trip story summary into _state
+    try:
+        prev_state = load_highlight_state(db, trip_id)
+        merged_paths = sorted(set(prev_state["consumedStoragePaths"]) | set(scanned_storage_paths or []))
+        merged_quotes = sorted(set(prev_state["consumedQuoteIds"]) | set(scanned_quote_ids or []))
+        merged_menus = sorted(set(prev_state["consumedMenuIds"]) | set(scanned_menu_ids or []))
+        next_summary = (report.updated_story_summary or "").strip() or prev_state["tripStorySummary"]
+        past_titles = list(prev_state["pastTitles"])
+        if final_title and (not past_titles or past_titles[-1] != final_title):
+            past_titles.append(final_title)
+        highlights_col.document(HIGHLIGHT_STATE_DOC_ID).set(
+            {
+                "consumedStoragePaths": merged_paths,
+                "consumedQuoteIds": merged_quotes,
+                "consumedMenuIds": merged_menus,
+                "tripStorySummary": next_summary[:MAX_TRIP_STORY_SUMMARY_CHARS],
+                "pastTitles": past_titles[-MAX_PAST_TITLES:],
+                "lastReadyAtMs": now_ms,
+                "updatedAtMs": now_ms,
+            },
+            merge=True,
+        )
+    except Exception as exc:
+        print(f"[publish_highlight_result] _state update skipped: {exc}")
 
     return doc_payload

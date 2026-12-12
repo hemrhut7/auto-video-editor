@@ -11,6 +11,8 @@ from .config import PipelineConfig
 from .pipeline import run_pipeline
 from .stages.firebase_source import (
     FirebaseMediaSource,
+    load_highlight_state,
+    load_trip_visual_config,
     publish_highlight_result,
     resolve_pending_dates,
 )
@@ -61,12 +63,21 @@ def main() -> int:
         target_date_env=target_date_env,
         target_dates_env=target_dates_env,
     )
+    force_reinclude = os.environ.get("FORCE_REINCLUDE", "").strip().lower() in ("1", "true", "yes")
+    use_incremental = (not target_dates_env.strip()) and (not force_reinclude)
+    highlight_state = load_highlight_state(db, trip_id)
+
     source = FirebaseMediaSource(
         trip_id=trip_id,
         target_dates=covered_dates,
         bucket_name=bucket_name,
         firestore_client=db,
         storage_client=storage_client,
+        incremental=use_incremental,
+        upper_bound_date=target_date,
+        consumed_storage_paths=set(highlight_state["consumedStoragePaths"]),
+        consumed_quote_ids=set(highlight_state["consumedQuoteIds"]),
+        consumed_menu_ids=set(highlight_state["consumedMenuIds"]),
     )
 
     date_label = (
@@ -74,8 +85,8 @@ def main() -> int:
         if len(covered_dates) > 1
         else target_date
     )
-    title = os.environ.get("HIGHLIGHT_TITLE", "").strip() or f"Daily Highlights — {date_label}"
-    subtitle = os.environ.get("HIGHLIGHT_SUBTITLE", "").strip() or trip_id
+    title = os.environ.get("HIGHLIGHT_TITLE", "").strip() or f"旅途精華 — {date_label}"
+    subtitle = os.environ.get("HIGHLIGHT_SUBTITLE", "").strip() or date_label
 
     scenic_raw = os.environ.get("SCENIC_RATIO", "").strip()
     scenic_ratio = float(scenic_raw) if scenic_raw else None
@@ -84,8 +95,16 @@ def main() -> int:
         tmp_path = Path(tmp_root)
         output_dir = tmp_path / "output"
         quotes_file = tmp_path / "quotes.json"
+        menus_file = tmp_path / "menus.json"
+        visual_cfg = load_trip_visual_config(
+            db=db,
+            storage_client=storage_client,
+            bucket_name=bucket_name,
+            trip_id=trip_id,
+            temp_dir=tmp_path,
+        )
 
-        # Pre-fetch quotes via source if needed after load_media; write temp quotes if available
+        # Pre-fetch quotes & menus via source right after Stage 1 loads them
         config = PipelineConfig(
             input_dir=tmp_path,
             output_dir=output_dir,
@@ -98,10 +117,17 @@ def main() -> int:
             gemini_model=os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"),
             scenic_ratio=scenic_ratio,
             quotes_file=quotes_file,
+            menus_file=menus_file,
+            trip_story_summary=highlight_state["tripStorySummary"],
+            past_titles=highlight_state["pastTitles"],
+            theme_primary_color=visual_cfg["theme_primary_color"],
+            theme_bg_color=visual_cfg["theme_bg_color"],
+            handdrawn_map_path=visual_cfg["handdrawn_map_path"],
+            handdrawn_map_bounds=visual_cfg["handdrawn_map_bounds"],
             workspace_tmp_dir=tmp_path / "work",
         )
 
-        # Wrap source to dump extracted quotes for Stage 2.5 right after Stage 1 loads them
+        # Wrap source to dump extracted quotes & menus for Stage 2.5 / Stage 3 right after Stage 1 loads them
         orig_load = source.load_media
 
         def _load_and_dump_quotes(run_tmp: Path):
@@ -109,6 +135,11 @@ def main() -> int:
             if source.extracted_quotes:
                 quotes_file.write_text(
                     json.dumps([q.model_dump() for q in source.extracted_quotes], ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            if source.extracted_menus:
+                menus_file.write_text(
+                    json.dumps([m.model_dump() for m in source.extracted_menus], ensure_ascii=False),
                     encoding="utf-8",
                 )
             return items
@@ -126,6 +157,9 @@ def main() -> int:
             report=report,
             title=title,
             subtitle=subtitle,
+            scanned_storage_paths=source.scanned_storage_paths,
+            scanned_quote_ids=source.scanned_quote_ids,
+            scanned_menu_ids=source.scanned_menu_ids,
         )
         print(f"[CloudRun] Completed for {trip_id} ({target_date}): {json.dumps(result_doc, ensure_ascii=False)}")
     return 0

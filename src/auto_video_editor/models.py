@@ -33,6 +33,8 @@ class MediaItem(BaseModel):
     quote_text: Optional[str] = None
     quote_speaker: Optional[str] = None
     is_anonymous_quote: bool = False
+    award_title: Optional[str] = None
+    award_rank: Optional[int] = None
 
     @property
     def aspect_ratio(self) -> float:
@@ -87,6 +89,53 @@ class QuoteEntry(BaseModel):
     media: list[dict] = Field(default_factory=list)
 
 
+class MenuHighlightEntry(BaseModel):
+    """AI menu translation entry aligned with Firestore /trips/{tripId}/aiMenus."""
+
+    id: str = ""
+    title: str = ""
+    restaurantType: str = ""
+    summary: str = ""
+    mustTry: list[str] = Field(default_factory=list)
+    allDishes: list[str] = Field(default_factory=list)
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    author: str = ""
+    date: str = ""
+    createdAtMs: Optional[int] = None
+    storagePath: str = ""
+    previewPath: str = ""
+    image_path: Optional[Path] = None
+
+
+class StoryCard(BaseModel):
+    """Optional standalone intertitle memory card (multi-quote card or menu photo card)."""
+
+    card_type: Literal["quote", "menu"] = "quote"
+    after_clip_index: int = 0
+    heading: str = ""
+    body: str = ""
+    items: list[str] = Field(default_factory=list)
+    subtext: Optional[str] = None
+    duration_sec: float = 2.6
+    source_id: Optional[str] = None
+    background_image_path: Optional[Path] = None
+
+
+class MapTransition(BaseModel):
+    """Animated handdrawn-map travel transition inserted between distant stops (>= 5 km)."""
+
+    after_clip_index: int
+    from_lat: float
+    from_lng: float
+    to_lat: float
+    to_lng: float
+    from_label: str = ""
+    to_label: str = ""
+    distance_km: float = 0.0
+    duration_sec: float = 1.8
+
+
 class SpotEntry(BaseModel):
     """Trip POI spot aligned with trips/<tripId>/data.js mapSpots/itinerary."""
 
@@ -130,6 +179,7 @@ class EDLClip(BaseModel):
     motion: MotionType = "zoom_in"
     landmark_label: Optional[str] = None
     caption_text: Optional[str] = None
+    award_badge: Optional[str] = None
     narrative_role: NarrativeRole = "build"
 
 
@@ -141,7 +191,10 @@ class EditDecisionList(BaseModel):
     music_id: str
     target_duration_sec: float
     clips: list[EDLClip]
+    story_cards: list[StoryCard] = Field(default_factory=list)
+    map_transitions: list[MapTransition] = Field(default_factory=list)
     credits: list[str] = Field(default_factory=list)
+    updated_story_summary: str = ""
 
 
 class AudioPlan(BaseModel):
@@ -181,3 +234,7 @@ class PipelineReport(BaseModel):
     geo_clusters_count: int = 0
     quotes_matched_count: int = 0
     featured_landmarks: list[str] = Field(default_factory=list)
+    title: str = ""
+    subtitle: str = ""
+    updated_story_summary: str = ""
+    story_cards_count: int = 0

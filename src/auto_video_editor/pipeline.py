@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import math
 import shutil
 import uuid
 from datetime import datetime
@@ -8,7 +10,7 @@ from typing import Optional
 
 from .config import PipelineConfig
 from .duration import plan_duration, resolve_auto_duration
-from .models import AudioPlan, MusicTrack, PipelineReport
+from .models import AudioPlan, MapTransition, MenuHighlightEntry, MusicTrack, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
 from .stages.director import GeminiDirector, LocalHeuristicDirector, load_music_library
 from .stages.geo_context import (
@@ -54,6 +56,74 @@ def _write_deferred_report(
     )
     report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
     return report
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _in_bounds(lat: Optional[float], lng: Optional[float], bounds: dict[str, float]) -> bool:
+    if lat is None or lng is None:
+        return False
+    return bounds["south"] <= lat <= bounds["north"] and bounds["west"] <= lng <= bounds["east"]
+
+
+def _build_map_transitions(
+    edl,
+    media_map: dict,
+    bounds: Optional[dict[str, float]],
+    *,
+    min_distance_km: float = 5.0,
+    max_transitions: int = 3,
+    duration_sec: float = 1.8,
+) -> list[MapTransition]:
+    if not bounds or len(edl.clips) < 2:
+        return []
+    candidates: list[MapTransition] = []
+    for idx in range(len(edl.clips) - 1):
+        c1, c2 = edl.clips[idx], edl.clips[idx + 1]
+        m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
+        if not m1 or not m2:
+            continue
+        if not (_in_bounds(m1.lat, m1.lng, bounds) and _in_bounds(m2.lat, m2.lng, bounds)):
+            continue
+        dist = _haversine_km(m1.lat, m1.lng, m2.lat, m2.lng)
+        if dist >= min_distance_km:
+            candidates.append(
+                MapTransition(
+                    after_clip_index=idx + 1,
+                    from_lat=float(m1.lat),
+                    from_lng=float(m1.lng),
+                    to_lat=float(m2.lat),
+                    to_lng=float(m2.lng),
+                    from_label=str(c1.landmark_label or m1.spot_name or "").strip(),
+                    to_label=str(c2.landmark_label or m2.spot_name or "").strip(),
+                    distance_km=round(dist, 1),
+                    duration_sec=duration_sec,
+                )
+            )
+    if len(candidates) > max_transitions:
+        candidates.sort(key=lambda t: t.distance_km, reverse=True)
+        candidates = candidates[:max_transitions]
+    candidates.sort(key=lambda t: t.after_clip_index)
+    return candidates
+
+
+def _load_menus_file(menus_path: Optional[Path]) -> list[MenuHighlightEntry]:
+    if not menus_path or not menus_path.is_file():
+        return []
+    try:
+        raw = json.loads(menus_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        return [MenuHighlightEntry(**item) for item in raw if isinstance(item, dict)]
+    except Exception:
+        return []
 
 
 def run_pipeline(
@@ -111,11 +181,13 @@ def run_pipeline(
             pace=config.pace,
         )
 
-        # Load optional spots.json and quotes.json (explicit flag or auto-detected in input_dir)
+        # Load optional spots.json, quotes.json, and menus.json
         spots_path = config.spots_file or (config.input_dir / "spots.json")
         quotes_path = config.quotes_file or (config.input_dir / "quotes.json")
+        menus_path = config.menus_file or (config.input_dir / "menus.json")
         spots = load_spots_file(spots_path)
         quotes = load_quotes_file(quotes_path)
+        menus = _load_menus_file(menus_path)
 
         # Pre-attach quotes & geo clusters before pool pruning so quote/spot-rich items stay in pool
         pre_features: dict = {}
@@ -182,7 +254,34 @@ def run_pipeline(
             scenic_ratio=config.scenic_ratio,
             geo_clusters=geo_clusters,
             enable_captions=config.enable_captions,
+            quotes=quotes,
+            menus=menus,
+            trip_story_summary=config.trip_story_summary,
+            past_titles=config.past_titles,
         )
+
+        # Populate handdrawn map transitions (>= 5 km between consecutive in-bounds stops, max 3)
+        media_map = {m.media_id: m for m in candidates}
+        if config.handdrawn_map_path and config.handdrawn_map_path.is_file() and config.handdrawn_map_bounds:
+            edl.map_transitions = _build_map_transitions(
+                edl, media_map, config.handdrawn_map_bounds, min_distance_km=5.0, max_transitions=3, duration_sec=1.8
+            )
+            if edl.map_transitions:
+                # Re-budget clip durations so clips + story_cards + map_transitions fit target_duration_sec
+                cards_total = sum(float(c.duration_sec or 0.0) for c in (edl.story_cards or []))
+                maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
+                clips_budget = max(len(edl.clips) * 1.0, edl.target_duration_sec - cards_total - maps_total)
+                cur_total = sum(c.duration_sec for c in edl.clips)
+                if cur_total > 0:
+                    scale = clips_budget / cur_total
+                    for c in edl.clips:
+                        c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
+                        if c.media_type == "video":
+                            item = media_map[c.media_id]
+                            if item.duration_sec > 0:
+                                c.end_sec = round(min(item.duration_sec, c.start_sec + c.duration_sec), 3)
+        else:
+            edl.map_transitions = []
 
         # Stage 4: Audio climax & beat snapping
         audio_plan: Optional[AudioPlan] = None
@@ -199,7 +298,6 @@ def run_pipeline(
         edl_path = config.output_dir / f"edl_{timestamp}.json"
         report_path = config.output_dir / f"report_{timestamp}.json"
 
-        media_map = {m.media_id: m for m in candidates}
         actual_duration = render_highlight_video(
             edl=edl,
             media_map=media_map,
@@ -210,6 +308,10 @@ def run_pipeline(
             target_h=config.height,
             fps=config.fps,
             font_path=config.font_path,
+            theme_primary_color=config.theme_primary_color,
+            theme_bg_color=config.theme_bg_color,
+            handdrawn_map_path=config.handdrawn_map_path,
+            handdrawn_map_bounds=config.handdrawn_map_bounds,
         )
 
         edl_path.write_text(edl.model_dump_json(indent=2), encoding="utf-8")
@@ -239,6 +341,10 @@ def run_pipeline(
             geo_clusters_count=len(geo_clusters) if geo_clusters else len(pre_clusters),
             quotes_matched_count=sum(1 for m in candidates if m.quote_text) or pre_quotes_matched,
             featured_landmarks=featured_landmarks,
+            title=edl.title or config.title,
+            subtitle=edl.subtitle or config.subtitle,
+            updated_story_summary=edl.updated_story_summary,
+            story_cards_count=len(edl.story_cards),
         )
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         return report

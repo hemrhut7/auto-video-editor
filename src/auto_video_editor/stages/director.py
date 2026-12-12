@@ -14,9 +14,12 @@ from ..models import (
     EditDecisionList,
     GeoCluster,
     MediaItem,
+    MenuHighlightEntry,
     MotionType,
     MusicTrack,
     NarrativeRole,
+    QuoteEntry,
+    StoryCard,
     VisionFeatures,
 )
 
@@ -86,6 +89,8 @@ def _sanitize_edl(
     music_library: list[MusicTrack],
     duration_plan: DurationPlan,
     enable_captions: bool = True,
+    quotes: Optional[list[QuoteEntry]] = None,
+    menus: Optional[list[MenuHighlightEntry]] = None,
 ) -> EditDecisionList:
     """Validate and normalize EDL clips against actual media items and target duration."""
     valid_music_ids = {m.music_id for m in music_library}
@@ -119,15 +124,23 @@ def _sanitize_edl(
             elif item.spot_name:
                 clip.landmark_label = item.spot_name
 
+        if not clip.award_badge and item.award_title:
+            clip.award_badge = item.award_title
+
         if not enable_captions:
             clip.caption_text = None
-        elif clip.caption_text:
-            cap = " ".join(clip.caption_text.split())
-            if item.is_anonymous_quote:
+        else:
+            raw_cap = clip.caption_text or (item.quote_text if item.quote_text else None)
+            if raw_cap:
+                cap = " ".join(str(raw_cap).split())
                 cap = _strip_anonymous_attribution(cap, item.uploader)
-            if len(cap) > 26:
-                cap = cap[:25] + "…"
-            clip.caption_text = cap or None
+                if item.quote_speaker and item.quote_speaker in cap:
+                    cap = cap.replace(item.quote_speaker, "").strip(" —–-:")
+                if len(cap) > 60:
+                    cap = cap[:59] + "…"
+                clip.caption_text = cap or None
+            else:
+                clip.caption_text = None
 
         sanitized_clips.append(clip)
 
@@ -148,11 +161,86 @@ def _sanitize_edl(
                 )
             )
 
-    # Rescale durations proportionally to match target_duration_sec
-    total = sum(c.duration_sec for c in sanitized_clips)
+    # Enforce strict chronological ordering by captured_at (preserving relative order when missing)
+    indexed_clips = list(enumerate(sanitized_clips))
+    indexed_clips.sort(
+        key=lambda pair: (
+            0 if media_map[pair[1].media_id].captured_at is not None else 1,
+            media_map[pair[1].media_id].captured_at.timestamp()
+            if media_map[pair[1].media_id].captured_at is not None
+            else float(pair[0]),
+            pair[0],
+        )
+    )
+    sanitized_clips = [pair[1] for pair in indexed_clips]
+    n_clips = len(sanitized_clips)
+    for idx, c in enumerate(sanitized_clips):
+        if idx == 0:
+            c.narrative_role = "intro"
+        elif idx == n_clips - 1:
+            c.narrative_role = "outro"
+        elif idx >= n_clips // 2:
+            c.narrative_role = "climax"
+        else:
+            c.narrative_role = "build"
+
+    # Sanitize standalone story_cards:
+    # - quote cards: ONLY allowed when >= 3 text-only quotes exist; combine into items, NO speaker names, NO heading
+    # - menu cards: attach menu photo background_image_path when available, NO speaker names
+    text_only_quotes = [
+        q for q in (quotes or [])
+        if q.text and q.text.strip() and not q.media_files and not q.media
+    ]
+    menu_by_id = {m.id: m for m in (menus or []) if m.id}
+    first_menu_with_img = next((m for m in (menus or []) if m.image_path), None)
+
+    sanitized_cards: list[StoryCard] = []
+    if enable_captions and edl.story_cards:
+        max_idx = len(sanitized_clips)
+        for card in edl.story_cards[:3]:
+            if card.card_type == "quote":
+                if len(text_only_quotes) < 3:
+                    continue
+                cleaned_items = [
+                    " ".join(str(x).split()).strip()[:80]
+                    for x in (card.items or [])
+                    if str(x).strip()
+                ]
+                if len(cleaned_items) < 3:
+                    cleaned_items = [
+                        " ".join(q.text.split()).strip()[:80]
+                        for q in text_only_quotes[:4]
+                    ]
+                card.heading = ""
+                card.items = cleaned_items[:5]
+                card.body = "\n".join(card.items)
+                card.subtext = None
+            else:
+                body = " ".join(str(card.body or "").split()).strip()
+                if not body:
+                    continue
+                card.heading = " ".join(str(card.heading or "").split()).strip()[:28]
+                card.body = body[:120]
+                subtext = " ".join(str(card.subtext or "").split()).strip() or None
+                card.subtext = subtext[:40] if subtext else None
+                matched_menu = menu_by_id.get(card.source_id or "") or first_menu_with_img
+                if matched_menu and matched_menu.image_path and not card.background_image_path:
+                    card.background_image_path = matched_menu.image_path
+
+            card.after_clip_index = max(0, min(int(card.after_clip_index), max_idx))
+            card.duration_sec = round(max(2.0, min(float(card.duration_sec or 2.6), 3.5)), 2)
+            sanitized_cards.append(card)
+    edl.story_cards = sanitized_cards
+    edl.updated_story_summary = str(edl.updated_story_summary or "").strip()[:800]
+
+    # Rescale clip durations so (clips + story_cards + map_transitions) stays close to target_duration_sec
+    cards_total = sum(card.duration_sec for card in sanitized_cards)
+    maps_total = sum(float(mt.duration_sec or 1.8) for mt in (edl.map_transitions or []))
     target = duration_plan.target_duration_sec
+    clips_budget = max(len(sanitized_clips) * 1.0, target - cards_total - maps_total)
+    total = sum(c.duration_sec for c in sanitized_clips)
     if total > 0:
-        scale = target / total
+        scale = clips_budget / total
         for c in sanitized_clips:
             c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
             if c.media_type == "video":
@@ -162,13 +250,8 @@ def _sanitize_edl(
 
     edl.clips = sanitized_clips
     edl.target_duration_sec = target
-    selected_items = [media_map[c.media_id] for c in sanitized_clips if c.media_id in media_map]
-    non_anon_uploaders = [m.uploader for m in selected_items if not m.is_anonymous_quote]
-    if edl.credits:
-        anon_uploaders = {m.uploader for m in selected_items if m.is_anonymous_quote and m.uploader != "Traveler"}
-        edl.credits = _filter_credits([c for c in edl.credits if c not in anon_uploaders])
-    if not edl.credits:
-        edl.credits = _filter_credits(non_anon_uploaders)
+    # Strictly no member names anywhere in the video (including outro credits)
+    edl.credits = []
     return edl
 
 
@@ -187,6 +270,10 @@ class Director(ABC):
         scenic_ratio: Optional[float] = None,
         geo_clusters: Optional[list[GeoCluster]] = None,
         enable_captions: bool = True,
+        quotes: Optional[list[QuoteEntry]] = None,
+        menus: Optional[list[MenuHighlightEntry]] = None,
+        trip_story_summary: str = "",
+        past_titles: Optional[list[str]] = None,
     ) -> EditDecisionList:
         raise NotImplementedError
 
@@ -260,6 +347,10 @@ class LocalHeuristicDirector(Director):
         scenic_ratio: Optional[float] = None,
         geo_clusters: Optional[list[GeoCluster]] = None,
         enable_captions: bool = True,
+        quotes: Optional[list[QuoteEntry]] = None,
+        menus: Optional[list[MenuHighlightEntry]] = None,
+        trip_story_summary: str = "",
+        past_titles: Optional[list[str]] = None,
     ) -> EditDecisionList:
         media_map = {m.media_id: m for m in candidates}
         ranked = sorted(
@@ -304,10 +395,46 @@ class LocalHeuristicDirector(Director):
                     duration_sec=round(per_clip, 3),
                     motion=self._MOTIONS[idx % len(self._MOTIONS)],
                     landmark_label=landmark,
-                    caption_text=_format_concise_caption(item) if enable_captions else None,
+                    caption_text=None,
+                    award_badge=item.award_title,
                     narrative_role=role,
                 )
             )
+
+        story_cards: list[StoryCard] = []
+        if enable_captions:
+            text_only_quotes = [
+                q for q in (quotes or [])
+                if q.text and q.text.strip() and not q.media_files and not q.media
+            ]
+            if len(text_only_quotes) >= 3:
+                items_list = [q.text.strip() for q in text_only_quotes[:4]]
+                story_cards.append(
+                    StoryCard(
+                        card_type="quote",
+                        after_clip_index=max(1, n // 3),
+                        heading="",
+                        body="\n".join(items_list),
+                        items=items_list,
+                        duration_sec=2.6,
+                    )
+                )
+            valid_menus = [m for m in (menus or []) if m.mustTry or m.summary]
+            if valid_menus:
+                m0 = valid_menus[0]
+                body = "、".join(m0.mustTry[:4]) if m0.mustTry else m0.summary
+                story_cards.append(
+                    StoryCard(
+                        card_type="menu",
+                        after_clip_index=max(1, (2 * n) // 3),
+                        heading=m0.restaurantType or m0.title or "旅途美食清單",
+                        body=body,
+                        subtext=m0.date or None,
+                        duration_sec=2.4,
+                        source_id=m0.id or None,
+                        background_image_path=m0.image_path,
+                    )
+                )
 
         music_id = music_library[0].music_id if music_library else "none"
         edl = EditDecisionList(
@@ -316,7 +443,9 @@ class LocalHeuristicDirector(Director):
             music_id=music_id,
             target_duration_sec=duration_plan.target_duration_sec,
             clips=clips,
-            credits=sorted({m.uploader for m in candidates if m.uploader and m.uploader != "無名"}),
+            story_cards=story_cards,
+            credits=[],
+            updated_story_summary=trip_story_summary,
         )
         return _sanitize_edl(
             edl,
@@ -325,6 +454,8 @@ class LocalHeuristicDirector(Director):
             music_library,
             duration_plan,
             enable_captions=enable_captions,
+            quotes=quotes,
+            menus=menus,
         )
 
 
@@ -356,6 +487,10 @@ class GeminiDirector(Director):
         scenic_ratio: Optional[float] = None,
         geo_clusters: Optional[list[GeoCluster]] = None,
         enable_captions: bool = True,
+        quotes: Optional[list[QuoteEntry]] = None,
+        menus: Optional[list[MenuHighlightEntry]] = None,
+        trip_story_summary: str = "",
+        past_titles: Optional[list[str]] = None,
     ) -> EditDecisionList:
         from google import genai
         from google.genai import types
@@ -389,6 +524,8 @@ class GeminiDirector(Director):
                     "quote_speaker": None if item.is_anonymous_quote else item.quote_speaker,
                     "is_anonymous_quote": item.is_anonymous_quote,
                     "uploader": None if item.is_anonymous_quote else item.uploader,
+                    "award_title": item.award_title,
+                    "award_rank": item.award_rank,
                 }
             )
 
@@ -413,6 +550,28 @@ class GeminiDirector(Director):
             for m in music_library
         ]
 
+        board_quotes_summaries = [
+            {
+                "id": q.id,
+                "date": q.date,
+                "text": q.text[:140],
+            }
+            for q in (quotes or [])[:15]
+            if q.text and q.text.strip() and not q.media_files and not q.media
+        ]
+
+        ai_menus_summaries = [
+            {
+                "id": m.id,
+                "restaurant_type": m.restaurantType or m.title,
+                "must_try": m.mustTry[:4],
+                "summary": m.summary[:100],
+                "date": m.date,
+            }
+            for m in (menus or [])[:10]
+            if (m.mustTry or m.summary)
+        ]
+
         scenic_instruction = ""
         if scenic_ratio is not None:
             clamped = min(max(scenic_ratio, 0.0), 1.0)
@@ -425,28 +584,45 @@ class GeminiDirector(Director):
                 f"請盡量精準符合此比例（若某一類素材數量不足則以現有素材補足）。"
             )
 
-        caption_instruction = (
-            "\n8. 留言金句與定位智慧剪輯："
-            "\n   - 請參考 location_clusters 與每個素材的 cluster_id、spot_name、lat/lng，確保各個主要停留站點皆有代表性畫面入選，並依旅遊動線自然推進。"
-            "\n   - 若素材尚未標註 landmarks 但可由座標 (lat, lng) 與縮圖辨識地點，請於 landmark_label 填入簡短繁體中文地名。"
-            "\n   - 帶有 quote_text 的素材代表團員留下故事或情緒，請優先考慮入選；並可從中提煉 ≤ 18 字的極簡金句填入 caption_text（若無適合留言則設為 null）。若 is_anonymous_quote=true，caption_text 絕對不可寫出作者名字。"
+        story_card_instruction = (
+            "\n8. 留言板內容、AI 菜單精華與去稱呼規則（重要）："
+            "\n   - 全片嚴禁出現任何發言者或團員名字（包含 caption_text、story_cards 與 credits，credits 一律回傳 []）。"
+            "\n   - 若入選照片本身帶有 quote_text，系統會自動補上該留言內容；你也可在 caption_text 保留精煉原句（不可寫出名字，不限 18 字）；其餘無留言照片保持 caption_text=null。"
+            "\n   - 純文字留言（board_quotes，無附照片）：只有在 board_quotes 數量 ≥ 3 則時，才可生成 1 張 card_type='quote' 記憶轉場卡，把 3～4 則最有趣的純文字留言放進 items 陣列（heading 留空字串 \"\"，不可寫名字）；若不足 3 則請勿生成 quote 卡片。"
+            "\n   - AI 菜單翻譯（ai_menus）：若有精彩的餐廳翻譯，可生成 1～2 張 card_type='menu' 美食卡（heading 填餐廳類型、body 填必點菜色、source_id 填該菜單 id，背景會自動套用菜單實拍照片）。"
             if enable_captions
-            else "\n8. 定位與留言輔助：請參考 location_clusters 與 quote_text 的情緒故事性進行選片與排序，但所有片段的 caption_text 必須設為 null。"
+            else "\n8. 定位與留言輔助：請參考 location_clusters、board_quotes 與 ai_menus 進行選片與排序，但所有片段的 caption_text 設為 null，story_cards 設為 []，credits 設為 []。"
         )
 
+        memory_section = ""
+        if trip_story_summary or past_titles:
+            past_titles_str = "、".join(past_titles or []) or "（無）"
+            memory_section = (
+                f"\n\n【前情提要（僅供延續敘事氛圍與避免標題撞名，嚴禁拿前情提要的舊事件製作本集 story_cards）】\n"
+                f"前幾集標題：{past_titles_str}\n"
+                f"旅程累積記憶：{trip_story_summary or '（尚無）'}"
+            )
+
         prompt = f"""
-你是一位專業的旅遊短影音導演。請根據以下候選素材的視覺特徵、GPS 定位分群、團員留言與縮圖，編排一支精采的直式旅遊精華短片。
+你是一位專業的旅遊短影音導演。請根據以下候選素材的視覺特徵、GPS 定位分群、本集新留言板、AI 菜單翻譯精華與縮圖，編排一支精采、有回憶感的直式旅遊精華短片。
 
 任務要求：
 1. 目標總長度：{duration_plan.target_duration_sec} 秒（請讓所有 clips 的 duration_sec 總和盡量等於 {duration_plan.target_duration_sec} 秒）。
-2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），依「起 (intro) -> 承 (build) -> 轉 (climax) -> 合 (outro)」敘事節奏排列。
-3. 多樣性原則：優先選擇有微笑人臉、著名地標、構圖豐富或帶有精彩留言的畫面，避免連續出現相同場景。
+2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），請嚴格依照素材的拍攝時間（captured_at）先後順序排列，呈現真實旅途回憶動線。
+3. 多樣性原則：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，避免連續出現相同場景。若素材有 award_title，請保留於該片段的 award_badge。
 4. 短片處理：若選中 type="video" 的素材，請設定合理的 start_sec 與 end_sec（區間長度需 >= 1.0 秒且不超過該影片的 duration_sec）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
-6. 標題與字幕：主標題可參考「{title}」（可微調得更有故事感），副標題參考「{subtitle}」。{scenic_instruction}{caption_instruction}
+6. 故事化中文字卡標題（重要）：請依本集真實景點、美食與氛圍，創作有故事感與回憶溫度的繁體中文主標題 title（≤ 18 字）與副標題 subtitle（≤ 24 字，可含日期與路線），取代生硬的英文或預設參考「{title} / {subtitle}」，並避開前幾集用過的標題。{scenic_instruction}{story_card_instruction}
+9. 旅程記憶壓縮（updated_story_summary）：請結合【前情提要】與本集新發生的亮點（關鍵景點、吃過的餐廳美食、搞笑事件或任務冠軍），輸出更新後的「按日／按集條列式」繁體中文旅程記憶摘要（400～600 字以內，每集約 1～2 句精煉重點，供下一集延續敘事）。{memory_section}
 
 景點空間分群摘要 (JSON)：
 {json.dumps(cluster_summaries, ensure_ascii=False, indent=2)}
+
+本集新留言板內容 (JSON)：
+{json.dumps(board_quotes_summaries, ensure_ascii=False, indent=2)}
+
+本集新 AI 菜單翻譯精華 (JSON)：
+{json.dumps(ai_menus_summaries, ensure_ascii=False, indent=2)}
 
 候選素材清單 (JSON)：
 {json.dumps(asset_summaries, ensure_ascii=False, indent=2)}
@@ -507,4 +683,6 @@ class GeminiDirector(Director):
             music_library,
             duration_plan,
             enable_captions=enable_captions,
+            quotes=quotes,
+            menus=menus,
         )

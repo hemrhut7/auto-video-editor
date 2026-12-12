@@ -153,7 +153,10 @@ def analyze_audio_and_snap_edl(
         beat_times = [round(float(t), 3) for t in librosa.frames_to_time(beat_frames, sr=sr)]
 
     raw_durations = [c.duration_sec for c in edl.clips]
-    snapped = snap_durations_to_beats(raw_durations, beat_times, target, min_clip_sec=min_clip_sec)
+    cards_total = sum(float(card.duration_sec or 0.0) for card in (edl.story_cards or []))
+    maps_total = sum(float(mt.duration_sec or 0.0) for mt in (edl.map_transitions or []))
+    clips_target = max(len(edl.clips) * min_clip_sec, target - cards_total - maps_total)
+    snapped = snap_durations_to_beats(raw_durations, beat_times, clips_target, min_clip_sec=min_clip_sec)
 
     for clip, new_dur in zip(edl.clips, snapped):
         clip.duration_sec = new_dur

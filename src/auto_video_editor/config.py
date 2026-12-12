@@ -77,7 +77,14 @@ class PipelineConfig:
     gemini_model: str = "gemini-4-hydrogen"
     scenic_ratio: Optional[float] = None
     quotes_file: Optional[Path] = None
+    menus_file: Optional[Path] = None
     spots_file: Optional[Path] = None
+    trip_story_summary: str = ""
+    past_titles: list[str] = field(default_factory=list)
+    theme_primary_color: str = ""
+    theme_bg_color: str = ""
+    handdrawn_map_path: Optional[Path] = None
+    handdrawn_map_bounds: Optional[dict[str, float]] = None
     enable_captions: bool = True
     enable_geocode: bool = False
     cluster_radius_m: float = 400.0
