@@ -252,6 +252,7 @@ class Director(ABC):
         menus: Optional[list[MenuHighlightEntry]] = None,
         trip_story_summary: str = "",
         past_titles: Optional[list[str]] = None,
+        scenic_ratio_is_recommendation: bool = False,
     ) -> EditDecisionList:
         raise NotImplementedError
 
@@ -292,7 +293,11 @@ def _pick_with_scenic_ratio(
     people_pool: list[MediaItem] = []
     for m in balanced:
         feat = features.get(m.media_id)
-        if (feat.face_count if feat else 0) == 0:
+        if feat and feat.photo_category:
+            is_scenic = feat.photo_category in ("scenic", "food")
+        else:
+            is_scenic = (feat.face_count if feat else 0) == 0
+        if is_scenic:
             scenic_pool.append(m)
         else:
             people_pool.append(m)
@@ -329,6 +334,7 @@ class LocalHeuristicDirector(Director):
         menus: Optional[list[MenuHighlightEntry]] = None,
         trip_story_summary: str = "",
         past_titles: Optional[list[str]] = None,
+        scenic_ratio_is_recommendation: bool = False,
     ) -> EditDecisionList:
         media_map = {m.media_id: m for m in candidates}
         ranked = sorted(
@@ -337,7 +343,10 @@ class LocalHeuristicDirector(Director):
             reverse=True,
         )
         picked = _pick_with_scenic_ratio(
-            ranked, features, duration_plan.target_clip_count, scenic_ratio
+            ranked,
+            features,
+            duration_plan.target_clip_count,
+            None if scenic_ratio_is_recommendation else scenic_ratio,
         )
         # Re-order chronologically for natural travel story progression
         picked.sort(key=lambda m: m.captured_at.timestamp() if m.captured_at else 0.0)
@@ -454,6 +463,7 @@ class GeminiDirector(Director):
         menus: Optional[list[MenuHighlightEntry]] = None,
         trip_story_summary: str = "",
         past_titles: Optional[list[str]] = None,
+        scenic_ratio_is_recommendation: bool = False,
     ) -> EditDecisionList:
         from google import genai
         from google.genai import types
@@ -466,6 +476,12 @@ class GeminiDirector(Director):
 
         for item in candidates:
             feat = features.get(item.media_id, VisionFeatures(media_id=item.media_id))
+            photo_category = feat.photo_category or ("scenic" if feat.face_count == 0 else "people")
+            is_pure_scenic = (
+                feat.photo_category == "scenic"
+                if feat.photo_category
+                else feat.face_count == 0
+            )
             asset_summaries.append(
                 {
                     "media_id": item.media_id,
@@ -475,7 +491,10 @@ class GeminiDirector(Director):
                     "orientation": "landscape" if item.is_landscape else "portrait_or_square",
                     "sharpness": feat.sharpness_score,
                     "face_count": feat.face_count,
-                    "is_pure_scenic": feat.face_count == 0,
+                    "photo_category": photo_category,
+                    "decision_score": feat.decision_score,
+                    "decision_dim_scores": feat.decision_dim_scores,
+                    "is_pure_scenic": is_pure_scenic,
                     "joy_score": feat.joy_score,
                     "landmarks": feat.landmarks,
                     "labels": feat.labels[:5],
@@ -541,11 +560,18 @@ class GeminiDirector(Director):
             scenic_pct = int(round(clamped * 100))
             target_scenic = round(duration_plan.target_clip_count * clamped)
             target_people = duration_plan.target_clip_count - target_scenic
-            scenic_instruction = (
-                f"\n7. 純風景照比例控制（重要）：使用者指定純風景照（is_pure_scenic=true, face_count=0）"
-                f"比例約為 {scenic_pct}%（約 {target_scenic} 個純風景片段 + 約 {target_people} 個人物/團體片段），"
-                f"請盡量精準符合此比例（若某一類素材數量不足則以現有素材補足）。"
-            )
+            if scenic_ratio_is_recommendation:
+                scenic_instruction = (
+                    f"\n7. AI 選片比例建議（軟參考）：根據前面素材池品質統計，建議風景／非人物比例約為 {scenic_pct}%"
+                    f"（約 {target_scenic} 個風景或美食片段 + 約 {target_people} 個人物/團體片段）；"
+                    f"此為軟性參考建議，請自由依故事流暢度、畫面張力與多樣性彈性微調最終比例。"
+                )
+            else:
+                scenic_instruction = (
+                    f"\n7. 純風景照比例控制（重要）：使用者指定純風景照（is_pure_scenic=true, face_count=0）"
+                    f"比例約為 {scenic_pct}%（約 {target_scenic} 個純風景片段 + 約 {target_people} 個人物/團體片段），"
+                    f"請盡量精準符合此比例（若某一類素材數量不足則以現有素材補足）。"
+                )
 
         story_card_instruction = (
             "\n8. 留言板內容、AI 菜單精華與去稱呼規則（重要）："

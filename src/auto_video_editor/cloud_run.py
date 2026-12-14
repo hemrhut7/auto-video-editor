@@ -92,6 +92,8 @@ def main() -> int:
 
     scenic_raw = os.environ.get("SCENIC_RATIO", "").strip()
     scenic_ratio = float(scenic_raw) if scenic_raw else None
+    enable_decision_raw = os.environ.get("ENABLE_DECISION_CURATION", "true").strip().lower()
+    enable_decision_curation = enable_decision_raw not in ("0", "false", "no", "off")
 
     with tempfile.TemporaryDirectory(prefix="highlight_job_") as tmp_root:
         tmp_path = Path(tmp_root)
@@ -117,6 +119,7 @@ def main() -> int:
             vision_backend=os.environ.get("VISION_BACKEND", "gcp"),  # type: ignore[arg-type]
             director_backend=os.environ.get("DIRECTOR_BACKEND", "gemini"),  # type: ignore[arg-type]
             gemini_model=os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"),
+            enable_decision_curation=enable_decision_curation,
             scenic_ratio=scenic_ratio,
             quotes_file=quotes_file,
             menus_file=menus_file,

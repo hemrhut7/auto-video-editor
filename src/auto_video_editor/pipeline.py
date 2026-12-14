@@ -12,6 +12,7 @@ from .config import PipelineConfig
 from .duration import plan_duration, resolve_auto_duration
 from .models import AudioPlan, MapTransition, MenuHighlightEntry, MusicTrack, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
+from .stages.decision_curator import DecisionCurator
 from .stages.director import GeminiDirector, LocalHeuristicDirector, load_music_library
 from .stages.geo_context import (
     apply_quote_score_boost,
@@ -43,6 +44,9 @@ def _write_deferred_report(
     defer_reason: str,
     total_raw_media: int,
     deduplicated_candidates: int,
+    *,
+    decision_curation_enabled: bool = False,
+    decision_junk_filtered_count: int = 0,
 ) -> PipelineReport:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     report_path = config.output_dir / f"report_deferred_{timestamp}.json"
@@ -54,6 +58,8 @@ def _write_deferred_report(
         required_min_assets=config.min_assets_30s,
         vision_backend=config.vision_backend,
         director_backend=config.director_backend,
+        decision_curation_enabled=decision_curation_enabled,
+        decision_junk_filtered_count=decision_junk_filtered_count,
     )
     report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
     return report
@@ -136,6 +142,7 @@ def _load_menus_file(menus_path: Optional[Path]) -> list[MenuHighlightEntry]:
 def run_pipeline(
     config: PipelineConfig,
     media_source: Optional[MediaSource] = None,
+    decision_curator: Optional[DecisionCurator] = None,
 ) -> PipelineReport:
     """Execute the full 5-stage automated highlight video editing pipeline."""
     config.resolve_credentials()
@@ -241,6 +248,78 @@ def run_pipeline(
         )
         apply_quote_score_boost(candidates, features_map)
 
+        # Stage 2c: gemini-decision-1 per-photo curation, junk elimination & ratio recommendation
+        decision_used = False
+        junk_filtered_count = 0
+        recommended_scenic_ratio: Optional[float] = None
+        curator: Optional[DecisionCurator] = decision_curator
+        if curator is None and config.enable_decision_curation and config.gemini_api_key:
+            curator = DecisionCurator(
+                api_key=config.gemini_api_key,
+                memorable_threshold=config.decision_memorable_threshold,
+                concurrency=config.decision_concurrency,
+            )
+
+        if curator is not None and config.enable_decision_curation:
+            decision_used = True
+            kept_candidates, junk_items = curator.curate(candidates, features_map)
+            junk_filtered_count = len(junk_items)
+            if config.target_duration_sec is None:
+                post_duration = resolve_auto_duration(
+                    available_count=len(kept_candidates),
+                    min_assets_30s=config.min_assets_30s,
+                    min_assets_60s=config.min_assets_60s,
+                    min_assets_90s=config.min_assets_90s,
+                )
+                if post_duration is None:
+                    return _write_deferred_report(
+                        config,
+                        defer_reason=(
+                            f"Insufficient curated travel assets ({len(kept_candidates)} < {config.min_assets_30s} "
+                            f"after filtering {junk_filtered_count} non-memorable assets); deferred to next trigger."
+                        ),
+                        total_raw_media=len(raw_items),
+                        deduplicated_candidates=len(deduped),
+                        decision_curation_enabled=True,
+                        decision_junk_filtered_count=junk_filtered_count,
+                    )
+                target_duration = post_duration
+                candidates = kept_candidates
+                duration_plan = plan_duration(
+                    target_duration_sec=target_duration,
+                    available_count=len(candidates),
+                    pace=config.pace,
+                )
+            else:
+                if kept_candidates:
+                    candidates = kept_candidates
+                else:
+                    candidates = sorted(
+                        candidates,
+                        key=lambda m: (
+                            features_map[m.media_id].memorable_prob
+                            if m.media_id in features_map and features_map[m.media_id].memorable_prob is not None
+                            else 0.0
+                        ),
+                        reverse=True,
+                    )[: min(3, len(candidates))]
+                    candidates.sort(key=lambda m: m.captured_at.timestamp() if m.captured_at else 0.0)
+                duration_plan = plan_duration(
+                    target_duration_sec=target_duration,
+                    available_count=len(candidates),
+                    pace=config.pace,
+                )
+
+            if config.scenic_ratio is None:
+                recommended_scenic_ratio = curator.recommend_scenic_ratio(candidates, features_map)
+
+        effective_scenic_ratio = (
+            config.scenic_ratio if config.scenic_ratio is not None else recommended_scenic_ratio
+        )
+        scenic_ratio_is_recommendation = (
+            config.scenic_ratio is None and recommended_scenic_ratio is not None
+        )
+
         # Stage 3: AI Director EDL generation
         music_library = load_music_library(config.music_dir)
         if config.director_backend == "gemini":
@@ -258,7 +337,8 @@ def run_pipeline(
             duration_plan=duration_plan,
             title=config.title,
             subtitle=config.subtitle,
-            scenic_ratio=config.scenic_ratio,
+            scenic_ratio=effective_scenic_ratio,
+            scenic_ratio_is_recommendation=scenic_ratio_is_recommendation,
             geo_clusters=geo_clusters,
             enable_captions=config.enable_captions,
             quotes=quotes,
@@ -350,6 +430,9 @@ def run_pipeline(
             director_backend=config.director_backend,
             director_model_used=getattr(director, "last_model_used", config.gemini_model),
             scenic_ratio_requested=config.scenic_ratio,
+            scenic_ratio_recommended=recommended_scenic_ratio,
+            decision_curation_enabled=decision_used,
+            decision_junk_filtered_count=junk_filtered_count,
             geo_clusters_count=len(geo_clusters) if geo_clusters else len(pre_clusters),
             quotes_matched_count=sum(1 for m in candidates if m.quote_text) or pre_quotes_matched,
             featured_landmarks=featured_landmarks,

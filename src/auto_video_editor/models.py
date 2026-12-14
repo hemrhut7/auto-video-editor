@@ -12,6 +12,7 @@ PaceType = Literal["relaxed", "balanced", "energetic"]
 MotionType = Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "static"]
 NarrativeRole = Literal["intro", "build", "climax", "outro"]
 PipelineStatus = Literal["rendered", "deferred"]
+PhotoCategory = Literal["", "people", "scenic", "food", "junk"]
 
 
 class MediaItem(BaseModel):
@@ -59,6 +60,10 @@ class VisionFeatures(BaseModel):
     landmarks: list[str] = Field(default_factory=list)
     labels: list[str] = Field(default_factory=list)
     overall_score: float = 0.0
+    photo_category: PhotoCategory = ""
+    memorable_prob: Optional[float] = None
+    decision_score: Optional[float] = None
+    decision_dim_scores: dict[str, float] = Field(default_factory=dict)
 
 
 class MusicTrack(BaseModel):
@@ -233,6 +238,9 @@ class PipelineReport(BaseModel):
     director_backend: str = ""
     director_model_used: str = ""
     scenic_ratio_requested: Optional[float] = None
+    scenic_ratio_recommended: Optional[float] = None
+    decision_curation_enabled: bool = False
+    decision_junk_filtered_count: int = 0
     geo_clusters_count: int = 0
     quotes_matched_count: int = 0
     featured_landmarks: list[str] = Field(default_factory=list)

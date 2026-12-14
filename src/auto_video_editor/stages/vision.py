@@ -141,9 +141,9 @@ class LocalVisionAnalyzer(VisionAnalyzer):
                         focal_x = min(max(cx_sum / face_count, 0.1), 0.9)
                         focal_y = min(max(cy_sum / face_count, 0.1), 0.9)
 
-            joy_score = 0.6 if face_count > 0 else 0.0
-            norm_sharp = min(sharp / 300.0, 1.0)
-            overall = norm_sharp * 0.6 + min(face_count * 0.25, 0.5) + (0.2 if item.media_type == "video" else 0.0)
+            # Score & category are delegated to Stage 2c (gemini-decision-1); vision retains focal crop coordinates only.
+            joy_score = 0.0
+            overall = 0.6 if item.media_type == "video" else 0.5
 
             results[item.media_id] = VisionFeatures(
                 media_id=item.media_id,
@@ -237,7 +237,7 @@ class GCPVisionAnalyzer(VisionAnalyzer):
                         media_id=item.media_id,
                         phash=phash_str,
                         sharpness_score=round(sharp, 2),
-                        overall_score=round(min(sharp / 300.0, 1.0) * 0.5, 4),
+                        overall_score=0.6 if item.media_type == "video" else 0.5,
                     )
                     continue
 
@@ -247,11 +247,6 @@ class GCPVisionAnalyzer(VisionAnalyzer):
                 focal_x, focal_y = 0.5, 0.5
 
                 if face_count > 0:
-                    joy_vals = [
-                        self._LIKELIHOOD_SCORES.get(int(f.joy_likelihood), 0.0)
-                        for f in faces
-                    ]
-                    joy_score = max(joy_vals)
                     xs, ys = [], []
                     for f in faces:
                         verts = f.bounding_poly.vertices
@@ -275,14 +270,7 @@ class GCPVisionAnalyzer(VisionAnalyzer):
                     if lb.description
                 ]
 
-                norm_sharp = min(sharp / 300.0, 1.0)
-                overall = (
-                    norm_sharp * 0.45
-                    + joy_score * 0.3
-                    + min(face_count * 0.1, 0.2)
-                    + (0.15 if landmarks else 0.0)
-                    + (0.1 if item.media_type == "video" else 0.0)
-                )
+                overall = 0.6 if item.media_type == "video" else 0.5
 
                 results[item.media_id] = VisionFeatures(
                     media_id=item.media_id,

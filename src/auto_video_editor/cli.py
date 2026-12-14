@@ -75,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target ratio (0.0 to 1.0) of pure scenic photos (no faces) in selected clips",
     )
     parser.add_argument(
+        "--no-decision-curation",
+        action="store_true",
+        help="Disable Stage 2c gemini-decision-1 photo curation and junk filtering",
+    )
+    parser.add_argument(
         "--quotes",
         type=Path,
         default=None,
@@ -143,6 +148,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         vision_backend=args.vision,
         director_backend=args.director,
         gemini_model=args.gemini_model,
+        enable_decision_curation=not args.no_decision_curation,
         scenic_ratio=args.scenic_ratio,
         quotes_file=args.quotes,
         spots_file=args.spots,

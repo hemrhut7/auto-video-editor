@@ -75,6 +75,9 @@ class PipelineConfig:
     vision_backend: Literal["gcp", "local"] = "gcp"
     director_backend: Literal["gemini", "local"] = "gemini"
     gemini_model: str = "gemini-4-hydrogen"
+    enable_decision_curation: bool = True
+    decision_memorable_threshold: float = 0.45
+    decision_concurrency: int = 2
     scenic_ratio: Optional[float] = None
     quotes_file: Optional[Path] = None
     menus_file: Optional[Path] = None
