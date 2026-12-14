@@ -21,6 +21,7 @@ DEFAULT_GEMINI_FALLBACK_CHAIN: list[str] = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
 ]
 
 DEFAULT_MODULE_ROOT = Path(__file__).resolve().parents[2]
@@ -75,9 +76,13 @@ class PipelineConfig:
     vision_backend: Literal["gcp", "local"] = "gcp"
     director_backend: Literal["gemini", "local"] = "gemini"
     gemini_model: str = "gemini-4-hydrogen"
+    gemini_retry_delay_sec: float = 2.0
     enable_decision_curation: bool = True
     decision_memorable_threshold: float = 0.45
     decision_concurrency: int = 2
+    enable_video_segment_selector: bool = True
+    min_dynamic_duration_sec: float = 25.0
+    max_dynamic_duration_sec: float = 95.0
     scenic_ratio: Optional[float] = None
     quotes_file: Optional[Path] = None
     menus_file: Optional[Path] = None

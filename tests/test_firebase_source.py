@@ -426,3 +426,51 @@ def test_exclude_consumed_explicit_dates_and_ready_doc_dedup(tmp_path: Path):
     )
     assert res["usedStoragePaths"] == ["trips/t/media/ep2_self.jpg"]
     assert res["scannedStoragePaths"] == ["trips/t/media/ep2_self.jpg", "trips/t/media/ep2_extra.jpg"]
+
+
+def test_collect_storage_entries_promotes_ai_menu_photos_with_place_labels():
+    menus_docs = [
+        {
+            "id": "menu-1",
+            "title": "札幌湯咖哩名店",
+            "restaurantType": "湯咖哩",
+            "storagePath": "trips/t/media/menus/curry.jpg",
+            "lat": 43.062,
+            "lng": 141.354,
+            "author": "小明",
+            "createdAt": "2026-12-12T12:00:00+09:00",
+            "createdAtMs": 1797044400000,
+        },
+        {
+            "id": "menu-2",
+            "location": "函館朝市",
+            "restaurantType": "海鮮丼",
+            "previewPath": "trips/t/media/menus/don_preview.jpg",
+            "createdAt": "2026-12-12T08:00:00+09:00",
+            "createdAtMs": 1797030000000,
+        },
+        {
+            "id": "menu-old",
+            "restaurantType": "拉麵",
+            "storagePath": "trips/t/media/menus/consumed.jpg",
+            "createdAt": "2026-12-12T09:00:00+09:00",
+        },
+    ]
+
+    entries, _quotes = _collect_storage_entries(
+        quotes_docs=[],
+        missions_docs=[],
+        menus_docs=menus_docs,
+        date_keys={"2026-12-12"},
+        consumed_storage_paths={"trips/t/media/menus/consumed.jpg"},
+        exclude_consumed=True,
+    )
+
+    by_path = {e["storage_path"]: e for e in entries}
+    assert set(by_path.keys()) == {
+        "trips/t/media/menus/curry.jpg",
+        "trips/t/media/menus/don_preview.jpg",
+    }
+    assert by_path["trips/t/media/menus/curry.jpg"]["spot_name"] == "札幌湯咖哩名店"
+    assert by_path["trips/t/media/menus/curry.jpg"]["lat"] == 43.062
+    assert by_path["trips/t/media/menus/don_preview.jpg"]["spot_name"] == "函館朝市"

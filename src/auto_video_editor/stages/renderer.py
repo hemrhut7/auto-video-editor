@@ -26,7 +26,7 @@ from moviepy import (
     concatenate_videoclips,
 )
 from moviepy.audio.fx import AudioFadeIn, AudioFadeOut, AudioLoop, MultiplyVolume
-from moviepy.video.fx import FadeIn, FadeOut, Loop
+from moviepy.video.fx import FadeIn, FadeOut
 
 from .geo_context import sanitize_location_label
 
@@ -249,9 +249,8 @@ def _build_video_subclip(
         except Exception:
             extracted_audio = None
     sub = sub.without_audio()
-    if sub.duration < edl_clip.duration_sec - 0.05:
-        sub = sub.with_effects([Loop(duration=edl_clip.duration_sec)])
-    sub = sub.with_duration(edl_clip.duration_sec)
+    actual_dur = round(max(0.1, float(sub.duration or edl_clip.duration_sec)), 3)
+    sub = sub.with_duration(actual_dur)
 
     if item.is_landscape:
         scale = (target_w * 0.96) / max(sub.w, 1)
@@ -260,7 +259,7 @@ def _build_video_subclip(
             [resized.with_position("center")],
             size=(target_w, target_h),
             bg_color=(14, 14, 18),
-        ).with_duration(edl_clip.duration_sec)
+        ).with_duration(actual_dur)
         cleanup_clips.append(comp)
         return comp, extracted_audio
 
@@ -269,7 +268,7 @@ def _build_video_subclip(
     x1 = max(0, (resized.w - target_w) // 2)
     y1 = max(0, (resized.h - target_h) // 2)
     cropped = resized.cropped(x1=x1, y1=y1, width=target_w, height=target_h).with_duration(
-        edl_clip.duration_sec
+        actual_dur
     )
     cleanup_clips.append(cropped)
     return cropped, extracted_audio
@@ -1181,11 +1180,8 @@ def render_highlight_video(
     video_audio_tracks: list = []
     duck_intervals: list[tuple[float, float]] = []
 
+    # Standalone story cards (quote wall and menu cards) are disabled.
     cards_by_index: dict[int, list[StoryCard]] = {}
-    for card in (edl.story_cards or []):
-        if card.card_type == "quote":
-            continue
-        cards_by_index.setdefault(int(card.after_clip_index), []).append(card)
 
     maps_by_index: dict[int, list[MapTransition]] = {}
     for mt in (edl.map_transitions or []):

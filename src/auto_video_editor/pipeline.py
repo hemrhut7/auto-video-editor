@@ -9,11 +9,17 @@ from pathlib import Path
 from typing import Optional
 
 from .config import PipelineConfig
-from .duration import plan_duration, resolve_auto_duration
+from .duration import plan_duration, plan_dynamic_duration, resolve_auto_duration
 from .models import AudioPlan, MapTransition, MenuHighlightEntry, MusicTrack, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
 from .stages.decision_curator import DecisionCurator
-from .stages.director import GeminiDirector, LocalHeuristicDirector, load_music_library
+from .stages.director import (
+    GeminiDirector,
+    LocalHeuristicDirector,
+    load_music_library,
+    rescale_clips_protecting_videos,
+)
+from .stages.video_selector import VideoSegmentSelector
 from .stages.geo_context import (
     apply_quote_score_boost,
     attach_quotes_to_media,
@@ -143,6 +149,7 @@ def run_pipeline(
     config: PipelineConfig,
     media_source: Optional[MediaSource] = None,
     decision_curator: Optional[DecisionCurator] = None,
+    video_selector: Optional[VideoSegmentSelector] = None,
 ) -> PipelineReport:
     """Execute the full 5-stage automated highlight video editing pipeline."""
     config.resolve_credentials()
@@ -168,16 +175,11 @@ def run_pipeline(
         # Stage 2a: Pre-filter deduplication & blur removal
         deduped, precomputed = deduplicate_and_filter(raw_items, min_keep=min(3, len(raw_items)))
 
-        # Resolve target duration (auto: 30s / 60s / 90s or defer if below threshold)
+        # Resolve initial target duration (auto dynamic 25s-95s or explicit) & early defer check
+        is_auto_duration = config.target_duration_sec is None
         target_duration = config.target_duration_sec
-        if target_duration is None:
-            target_duration = resolve_auto_duration(
-                available_count=len(deduped),
-                min_assets_30s=config.min_assets_30s,
-                min_assets_60s=config.min_assets_60s,
-                min_assets_90s=config.min_assets_90s,
-            )
-            if target_duration is None:
+        if is_auto_duration:
+            if len(deduped) < config.min_assets_30s:
                 return _write_deferred_report(
                     config,
                     defer_reason=(
@@ -187,13 +189,24 @@ def run_pipeline(
                     total_raw_media=len(raw_items),
                     deduplicated_candidates=len(deduped),
                 )
-
-        # Duration-driven candidate pool sizing
-        duration_plan = plan_duration(
-            target_duration_sec=target_duration,
-            available_count=len(deduped),
-            pace=config.pace,
-        )
+            seed_target = resolve_auto_duration(
+                available_count=len(deduped),
+                min_assets_30s=config.min_assets_30s,
+                min_assets_60s=config.min_assets_60s,
+                min_assets_90s=config.min_assets_90s,
+            ) or 60.0
+            duration_plan = plan_duration(
+                target_duration_sec=max(45.0, seed_target),
+                available_count=len(deduped),
+                pace=config.pace,
+            )
+            target_duration = duration_plan.target_duration_sec
+        else:
+            duration_plan = plan_duration(
+                target_duration_sec=target_duration,
+                available_count=len(deduped),
+                pace=config.pace,
+            )
 
         # Load optional spots.json, quotes.json, and menus.json
         spots_path = config.spots_file or (config.input_dir / "spots.json")
@@ -264,14 +277,8 @@ def run_pipeline(
             decision_used = True
             kept_candidates, junk_items = curator.curate(candidates, features_map)
             junk_filtered_count = len(junk_items)
-            if config.target_duration_sec is None:
-                post_duration = resolve_auto_duration(
-                    available_count=len(kept_candidates),
-                    min_assets_30s=config.min_assets_30s,
-                    min_assets_60s=config.min_assets_60s,
-                    min_assets_90s=config.min_assets_90s,
-                )
-                if post_duration is None:
+            if is_auto_duration:
+                if len(kept_candidates) < config.min_assets_30s:
                     return _write_deferred_report(
                         config,
                         defer_reason=(
@@ -283,13 +290,7 @@ def run_pipeline(
                         decision_curation_enabled=True,
                         decision_junk_filtered_count=junk_filtered_count,
                     )
-                target_duration = post_duration
                 candidates = kept_candidates
-                duration_plan = plan_duration(
-                    target_duration_sec=target_duration,
-                    available_count=len(candidates),
-                    pace=config.pace,
-                )
             else:
                 if kept_candidates:
                     candidates = kept_candidates
@@ -313,6 +314,41 @@ def run_pipeline(
             if config.scenic_ratio is None:
                 recommended_scenic_ratio = curator.recommend_scenic_ratio(candidates, features_map)
 
+        # Stage 2d: Full-video highlight segment selection (3-6s, or full original if <3s)
+        selector: Optional[VideoSegmentSelector] = video_selector
+        if selector is None and config.enable_video_segment_selector and config.gemini_api_key:
+            selector = VideoSegmentSelector(
+                api_key=config.gemini_api_key,
+                model_name=config.gemini_model,
+                retry_delay_sec=config.gemini_retry_delay_sec,
+            )
+        if selector is not None and config.enable_video_segment_selector:
+            selector.analyze_videos(candidates, features_map, run_tmp_dir)
+
+        if is_auto_duration:
+            dyn_plan = plan_dynamic_duration(
+                candidates=candidates,
+                features=features_map,
+                pace=config.pace,
+                min_assets=config.min_assets_30s,
+                min_duration_sec=config.min_dynamic_duration_sec,
+                max_duration_sec=config.max_dynamic_duration_sec,
+            )
+            if dyn_plan is None:
+                return _write_deferred_report(
+                    config,
+                    defer_reason=(
+                        f"Insufficient curated travel assets ({len(candidates)} < {config.min_assets_30s}); "
+                        "deferred to next trigger."
+                    ),
+                    total_raw_media=len(raw_items),
+                    deduplicated_candidates=len(deduped),
+                    decision_curation_enabled=decision_used,
+                    decision_junk_filtered_count=junk_filtered_count,
+                )
+            duration_plan = dyn_plan
+            target_duration = dyn_plan.target_duration_sec
+
         effective_scenic_ratio = (
             config.scenic_ratio if config.scenic_ratio is not None else recommended_scenic_ratio
         )
@@ -326,6 +362,7 @@ def run_pipeline(
             director = GeminiDirector(
                 api_key=config.gemini_api_key or "",
                 model_name=config.gemini_model,
+                retry_delay_sec=config.gemini_retry_delay_sec,
             )
         else:
             director = LocalHeuristicDirector()
@@ -353,20 +390,21 @@ def run_pipeline(
         edl.map_transitions = _build_map_transitions(
             edl, media_map, map_bounds, min_distance_km=5.0, max_transitions=None, duration_sec=2.2
         )
-        if edl.map_transitions:
-            # Re-budget clip durations so clips + story_cards + map_transitions fit target_duration_sec
-            cards_total = sum(float(c.duration_sec or 0.0) for c in (edl.story_cards or []))
-            maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
-            clips_budget = max(len(edl.clips) * 1.0, edl.target_duration_sec - cards_total - maps_total)
-            cur_total = sum(c.duration_sec for c in edl.clips)
-            if cur_total > 0:
-                scale = clips_budget / cur_total
-                for c in edl.clips:
-                    c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
-                    if c.media_type == "video":
-                        item = media_map[c.media_id]
-                        if item.duration_sec > 0:
-                            c.end_sec = round(min(item.duration_sec, c.start_sec + c.duration_sec), 3)
+        maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
+        if is_auto_duration:
+            natural_total = sum(c.duration_sec for c in edl.clips) + maps_total
+            target_duration = round(
+                min(config.max_dynamic_duration_sec, max(config.min_dynamic_duration_sec, natural_total)),
+                2,
+            )
+            edl.target_duration_sec = target_duration
+            if natural_total < config.min_dynamic_duration_sec or natural_total > config.max_dynamic_duration_sec:
+                clips_budget = max(len(edl.clips) * 1.0, target_duration - maps_total)
+                rescale_clips_protecting_videos(edl.clips, media_map, clips_budget)
+        elif edl.map_transitions:
+            # Fixed explicit target_duration_sec: rescale photo durations first to protect videos
+            clips_budget = max(len(edl.clips) * 1.0, edl.target_duration_sec - maps_total)
+            rescale_clips_protecting_videos(edl.clips, media_map, clips_budget)
 
         # Stage 4: Audio climax & beat snapping
         audio_plan: Optional[AudioPlan] = None
@@ -374,7 +412,7 @@ def run_pipeline(
         music_credit = format_music_credit(selected_track)
         if selected_track and selected_track.file_path and selected_track.file_path.exists():
             audio_plan = analyze_audio_and_snap_edl(
-                edl, selected_track.file_path, music_credit=music_credit
+                edl, selected_track.file_path, music_credit=music_credit, media_map=media_map
             )
 
         # Stage 5: Render 1080x1920 highlight video

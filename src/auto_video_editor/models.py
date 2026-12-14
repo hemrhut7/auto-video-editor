@@ -64,6 +64,17 @@ class VisionFeatures(BaseModel):
     memorable_prob: Optional[float] = None
     decision_score: Optional[float] = None
     decision_dim_scores: dict[str, float] = Field(default_factory=dict)
+    recommended_start_sec: Optional[float] = None
+    recommended_end_sec: Optional[float] = None
+    video_highlight_reason: str = ""
+
+
+class VideoSegmentRecommendation(BaseModel):
+    """Structured segment pick returned by Stage 2d video analysis."""
+
+    start_sec: float = 0.0
+    end_sec: float = 3.0
+    highlight_reason: str = ""
 
 
 class MusicTrack(BaseModel):

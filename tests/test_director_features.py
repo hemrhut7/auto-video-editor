@@ -81,9 +81,10 @@ def test_gemini_director_fallback_chain(tmp_path: Path):
             api_key="dummy-key",
             model_name="gemini-4-hydrogen",
             fallback_models=["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash"],
+            retry_delay_sec=0.0,
         )
         edl = director.direct(items, feats, music, plan, "Trip", "Kyoto", scenic_ratio=0.5)
 
-    assert called_models == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert called_models == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.8-flash"]
     assert director.last_model_used == "gemini-3.8-flash"
     assert len(edl.clips) == 1

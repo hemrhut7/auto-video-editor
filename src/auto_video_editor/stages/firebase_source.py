@@ -207,12 +207,37 @@ def _collect_trip_highlight_inputs(
         if not _matches_date_scope(dk, date_keys, incremental=incremental, upper_bound_date=upper_bound_date):
             continue
         mid = str(menu.get("id") or "").strip()
-        if effective_exclude and mid and mid in consumed_menus:
-            continue
+        sp = str(menu.get("storagePath") or menu.get("previewPath") or "").strip()
         must_try = [str(x).strip() for x in (menu.get("mustTry") or []) if str(x).strip()]
         all_dishes = [str(x).strip() for x in (menu.get("allDishes") or []) if str(x).strip()]
         summary = str(menu.get("summary") or "").strip()
         rest_type = str(menu.get("restaurantType") or menu.get("title") or "").strip()
+        loc_or_store = (
+            sanitize_location_label(menu.get("location") or menu.get("spotName"))
+            or sanitize_location_label(menu.get("storeName") or menu.get("title"))
+            or sanitize_location_label(rest_type)
+        )
+        uploader = str(menu.get("author") or "Traveler").strip() or "Traveler"
+        lat = menu.get("lat") if isinstance(menu.get("lat"), (int, float)) else None
+        lng = menu.get("lng") if isinstance(menu.get("lng"), (int, float)) else None
+        created_ms = menu.get("createdAtMs") if isinstance(menu.get("createdAtMs"), (int, float)) else None
+
+        if sp and sp not in seen_paths and not (effective_exclude and sp in consumed_paths):
+            seen_paths.add(sp)
+            media_entries.append(
+                {
+                    "storage_path": sp,
+                    "uploader": uploader,
+                    "lat": lat,
+                    "lng": lng,
+                    "spot_name": loc_or_store or None,
+                    "is_anonymous": False,
+                    "created_at_ms": created_ms,
+                }
+            )
+
+        if effective_exclude and mid and mid in consumed_menus:
+            continue
         if not (rest_type or must_try or summary):
             continue
         menus_out.append(
@@ -223,11 +248,11 @@ def _collect_trip_highlight_inputs(
                 summary=summary,
                 mustTry=must_try[:5],
                 allDishes=all_dishes[:8],
-                lat=menu.get("lat") if isinstance(menu.get("lat"), (int, float)) else None,
-                lng=menu.get("lng") if isinstance(menu.get("lng"), (int, float)) else None,
-                author=str(menu.get("author") or "").strip(),
+                lat=lat,
+                lng=lng,
+                author=uploader,
                 date=dk,
-                createdAtMs=menu.get("createdAtMs") if isinstance(menu.get("createdAtMs"), int) else None,
+                createdAtMs=int(created_ms) if isinstance(created_ms, (int, float)) else None,
                 storagePath=str(menu.get("storagePath") or "").strip(),
                 previewPath=str(menu.get("previewPath") or "").strip(),
             )
@@ -429,22 +454,6 @@ class FirebaseMediaSource(MediaSource):
 
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             list(pool.map(_download_one, enumerate(entries, start=1)))
-
-        # Download AI menu photos over GCP internal network for menu card backgrounds
-        if menus:
-            menus_dir = temp_dir / "gcs_menus"
-            menus_dir.mkdir(parents=True, exist_ok=True)
-            for idx, menu in enumerate(menus, start=1):
-                sp = menu.previewPath or menu.storagePath
-                if not sp:
-                    continue
-                try:
-                    dest = menus_dir / f"menu_{idx:03d}_{Path(sp).name}"
-                    blob = bucket.blob(sp)
-                    blob.download_to_filename(str(dest))
-                    menu.image_path = dest
-                except Exception:
-                    continue
 
         items = LocalFolderSource(raw_dir).load_media(temp_dir)
         for item in items:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from abc import ABC, abstractmethod
 from itertools import zip_longest
 from pathlib import Path
@@ -23,6 +24,11 @@ from ..models import (
     VisionFeatures,
 )
 from .geo_context import sanitize_location_label
+from .video_selector import (
+    clamp_video_segment,
+    compute_fallback_video_segment,
+    is_retryable_gemini_error,
+)
 
 _ANON_CREDIT_NAMES = {"無名", "匿名", "anonymous", "anon"}
 _IMAGE_MIME_BY_EXT = {
@@ -83,6 +89,45 @@ def _format_concise_caption(item: MediaItem, max_len: int = 18) -> Optional[str]
     return f"「{text}」"
 
 
+def rescale_clips_protecting_videos(
+    clips: list[EDLClip],
+    media_map: dict[str, MediaItem],
+    clips_budget: float,
+) -> None:
+    """Scale photo durations first so videos retain their curated 3-6s (or <3s full) lengths."""
+    if not clips or clips_budget <= 0:
+        return
+    video_clips = [c for c in clips if c.media_type == "video"]
+    photo_clips = [c for c in clips if c.media_type != "video"]
+    video_total = sum(c.duration_sec for c in video_clips)
+    if photo_clips and clips_budget - video_total >= len(photo_clips) * 1.0:
+        photo_total = sum(c.duration_sec for c in photo_clips)
+        if photo_total > 0:
+            p_scale = (clips_budget - video_total) / photo_total
+            for c in photo_clips:
+                c.duration_sec = round(max(1.0, min(6.0, c.duration_sec * p_scale)), 3)
+        return
+
+    total = sum(c.duration_sec for c in clips)
+    if total <= 0:
+        return
+    scale = clips_budget / total
+    for c in clips:
+        if c.media_type == "video":
+            item = media_map.get(c.media_id)
+            if item and item.duration_sec > 0:
+                if item.duration_sec <= 3.0:
+                    c.start_sec = 0.0
+                    c.end_sec = round(max(0.1, item.duration_sec), 3)
+                    c.duration_sec = c.end_sec
+                else:
+                    scaled_dur = max(3.0, min(6.0, c.duration_sec * scale))
+                    c.end_sec = round(min(item.duration_sec, c.start_sec + scaled_dur), 3)
+                    c.duration_sec = round(max(0.1, c.end_sec - c.start_sec), 3)
+        else:
+            c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
+
+
 def _sanitize_edl(
     edl: EditDecisionList,
     media_map: dict[str, MediaItem],
@@ -107,12 +152,15 @@ def _sanitize_edl(
         seen_ids.add(clip.media_id)
         clip.media_type = item.media_type
         if item.media_type == "video":
-            max_dur = max(1.0, item.duration_sec)
-            start = max(0.0, min(clip.start_sec, max(0.0, max_dur - 1.0)))
-            end = min(max_dur, max(start + 1.0, clip.end_sec if clip.end_sec > start else start + clip.duration_sec))
-            clip.start_sec = round(start, 3)
-            clip.end_sec = round(end, 3)
-            clip.duration_sec = round(max(1.0, end - start), 3)
+            raw_end = (
+                clip.end_sec
+                if clip.end_sec > clip.start_sec
+                else clip.start_sec + clip.duration_sec
+            )
+            start, end = clamp_video_segment(clip.start_sec, raw_end, item.duration_sec)
+            clip.start_sec = start
+            clip.end_sec = end
+            clip.duration_sec = round(max(0.1, end - start), 3)
         else:
             clip.start_sec = 0.0
             clip.end_sec = 0.0
@@ -147,13 +195,31 @@ def _sanitize_edl(
         # Fallback if model returned no valid media_ids
         fallback_items = list(media_map.values())[: duration_plan.target_clip_count]
         for idx, item in enumerate(fallback_items):
+            if item.media_type == "video":
+                feat = features_map.get(item.media_id)
+                if (
+                    feat is not None
+                    and feat.recommended_start_sec is not None
+                    and feat.recommended_end_sec is not None
+                ):
+                    v_start, v_end = clamp_video_segment(
+                        feat.recommended_start_sec,
+                        feat.recommended_end_sec,
+                        item.duration_sec,
+                    )
+                else:
+                    v_start, v_end = compute_fallback_video_segment(item.duration_sec)
+                clip_dur = round(max(0.1, v_end - v_start), 3)
+            else:
+                v_start, v_end = 0.0, 0.0
+                clip_dur = duration_plan.avg_clip_sec
             sanitized_clips.append(
                 EDLClip(
                     media_id=item.media_id,
                     media_type=item.media_type,
-                    start_sec=0.0,
-                    end_sec=min(item.duration_sec, duration_plan.avg_clip_sec) if item.media_type == "video" else 0.0,
-                    duration_sec=duration_plan.avg_clip_sec,
+                    start_sec=v_start,
+                    end_sec=v_end,
+                    duration_sec=clip_dur,
                     motion="zoom_in" if idx % 2 == 0 else "zoom_out",
                     landmark_label=item.spot_name,
                     caption_text=_format_concise_caption(item) if enable_captions else None,
@@ -183,48 +249,15 @@ def _sanitize_edl(
         else:
             c.narrative_role = "build"
 
-    # Sanitize standalone story_cards:
-    # - quote card wall removed; only menu cards with photo backgrounds are supported
-    menu_by_id = {m.id: m for m in (menus or []) if m.id}
-    first_menu_with_img = next((m for m in (menus or []) if m.image_path), None)
-
-    sanitized_cards: list[StoryCard] = []
-    if enable_captions and edl.story_cards:
-        max_idx = len(sanitized_clips)
-        for card in edl.story_cards[:3]:
-            if card.card_type == "quote":
-                continue
-            body = " ".join(str(card.body or "").split()).strip()
-            if not body:
-                continue
-            card.heading = " ".join(str(card.heading or "").split()).strip()[:28]
-            card.body = body[:120]
-            subtext = " ".join(str(card.subtext or "").split()).strip() or None
-            card.subtext = subtext[:40] if subtext else None
-            matched_menu = menu_by_id.get(card.source_id or "") or first_menu_with_img
-            if matched_menu and matched_menu.image_path and not card.background_image_path:
-                card.background_image_path = matched_menu.image_path
-
-            card.after_clip_index = max(0, min(int(card.after_clip_index), max_idx))
-            card.duration_sec = round(max(2.0, min(float(card.duration_sec or 2.6), 3.5)), 2)
-            sanitized_cards.append(card)
-    edl.story_cards = sanitized_cards
+    # Standalone story cards (quote wall and menu cards) are disabled.
+    edl.story_cards = []
     edl.updated_story_summary = str(edl.updated_story_summary or "").strip()[:800]
 
-    # Rescale clip durations so (clips + story_cards + map_transitions) stays close to target_duration_sec
-    cards_total = sum(card.duration_sec for card in sanitized_cards)
+    # Rescale photo durations first so videos keep their curated 3-6s (or <3s full) lengths
     maps_total = sum(float(mt.duration_sec or 1.8) for mt in (edl.map_transitions or []))
     target = duration_plan.target_duration_sec
-    clips_budget = max(len(sanitized_clips) * 1.0, target - cards_total - maps_total)
-    total = sum(c.duration_sec for c in sanitized_clips)
-    if total > 0:
-        scale = clips_budget / total
-        for c in sanitized_clips:
-            c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
-            if c.media_type == "video":
-                item = media_map[c.media_id]
-                if item.duration_sec > 0:
-                    c.end_sec = round(min(item.duration_sec, c.start_sec + c.duration_sec), 3)
+    clips_budget = max(len(sanitized_clips) * 1.0, target - maps_total)
+    rescale_clips_protecting_videos(sanitized_clips, media_map, clips_budget)
 
     edl.clips = sanitized_clips
     edl.target_duration_sec = target
@@ -370,9 +403,21 @@ class LocalHeuristicDirector(Director):
             start_sec = 0.0
             end_sec = 0.0
             if item.media_type == "video":
-                clip_len = min(item.duration_sec, max(1.0, per_clip))
-                start_sec = max(0.0, (item.duration_sec - clip_len) / 2.0)
-                end_sec = start_sec + clip_len
+                if (
+                    feat is not None
+                    and feat.recommended_start_sec is not None
+                    and feat.recommended_end_sec is not None
+                ):
+                    start_sec, end_sec = clamp_video_segment(
+                        feat.recommended_start_sec,
+                        feat.recommended_end_sec,
+                        item.duration_sec,
+                    )
+                else:
+                    start_sec, end_sec = compute_fallback_video_segment(item.duration_sec)
+                clip_dur = round(max(0.1, end_sec - start_sec), 3)
+            else:
+                clip_dur = round(per_clip, 3)
 
             clips.append(
                 EDLClip(
@@ -380,7 +425,7 @@ class LocalHeuristicDirector(Director):
                     media_type=item.media_type,
                     start_sec=round(start_sec, 3),
                     end_sec=round(end_sec, 3),
-                    duration_sec=round(per_clip, 3),
+                    duration_sec=clip_dur,
                     motion=self._MOTIONS[idx % len(self._MOTIONS)],
                     landmark_label=landmark,
                     caption_text=None,
@@ -390,23 +435,6 @@ class LocalHeuristicDirector(Director):
             )
 
         story_cards: list[StoryCard] = []
-        if enable_captions:
-            valid_menus = [m for m in (menus or []) if m.mustTry or m.summary]
-            if valid_menus:
-                m0 = valid_menus[0]
-                body = "、".join(m0.mustTry[:4]) if m0.mustTry else m0.summary
-                story_cards.append(
-                    StoryCard(
-                        card_type="menu",
-                        after_clip_index=max(1, (2 * n) // 3),
-                        heading=m0.restaurantType or m0.title or "旅途美食清單",
-                        body=body,
-                        subtext=m0.date or None,
-                        duration_sec=2.4,
-                        source_id=m0.id or None,
-                        background_image_path=m0.image_path,
-                    )
-                )
 
         music_id = music_library[0].music_id if music_library else "none"
         edl = EditDecisionList(
@@ -439,13 +467,17 @@ class GeminiDirector(Director):
         api_key: str,
         model_name: str = "gemini-4-hydrogen",
         fallback_models: Optional[list[str]] = None,
+        retry_delay_sec: float = 2.0,
+        max_retries: int = 1,
     ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiDirector.")
         self.api_key = api_key
         chain = [model_name] + (fallback_models if fallback_models is not None else DEFAULT_GEMINI_FALLBACK_CHAIN)
-        # Deduplicate while preserving priority order (4 > 3.8 > 3.7 > 3.6 > 3.5)
+        # Deduplicate while preserving priority order (4-hydrogen > 3.8 > 3.6 > 3.5 > 3.5-lite)
         self.model_chain: list[str] = list(dict.fromkeys(chain))
+        self.retry_delay_sec = max(0.0, float(retry_delay_sec))
+        self.max_retries = max(0, int(max_retries))
         self.last_model_used: str = ""
 
     def direct(
@@ -508,6 +540,9 @@ class GeminiDirector(Director):
                     "uploader": None if item.is_anonymous_quote else item.uploader,
                     "award_title": item.award_title,
                     "award_rank": item.award_rank,
+                    "recommended_start_sec": feat.recommended_start_sec,
+                    "recommended_end_sec": feat.recommended_end_sec,
+                    "video_highlight_reason": feat.video_highlight_reason or None,
                 }
             )
 
@@ -574,11 +609,11 @@ class GeminiDirector(Director):
                 )
 
         story_card_instruction = (
-            "\n8. 留言板內容、AI 菜單精華與去稱呼規則（重要）："
+            "\n8. 留言板內容、菜單照片標示與去稱呼規則（重要）："
             "\n   - 全片嚴禁出現任何發言者或團員名字（包含 caption_text、story_cards 與 credits，credits 一律回傳 []）。"
-            "\n   - 若入選照片本身帶有 quote_text，系統會自動補上該留言內容；你也可在 caption_text 保留精煉原句（不可寫出名字，不限 18 字）；其餘無留言照片保持 caption_text=null。"
-            "\n   - 禁止生成任何 card_type='quote' 留言板卡片牆；story_cards 僅允許生成 card_type='menu' 美食卡。"
-            "\n   - AI 菜單翻譯（ai_menus）：若有精彩的餐廳翻譯，可生成 1～2 張 card_type='menu' 美食卡（heading 填餐廳類型、body 填必點菜色、source_id 填該菜單 id，背景會自動套用菜單實拍照片）。"
+            "\n   - 若入選照片本身帶有 quote_text，系統會自動補上該留言內容；你也可在 caption_text 保留精煉原句（不可寫出名字，不限 18 字）；其餘無留言照片（包含菜單翻譯照片）保持 caption_text=null。"
+            "\n   - 禁止生成任何獨立轉場卡片牆（包含留言卡與美食卡），story_cards 一律設為 []。"
+            "\n   - 若選中來自 AI 菜單翻譯的照片，只須在該片段的 landmark_label 顯示地名、店名或餐廳類型（參考 spot_name），不要在畫面列出菜色明細。"
             if enable_captions
             else "\n8. 定位與留言輔助：請參考 location_clusters、board_quotes 與 ai_menus 進行選片與排序，但所有片段的 caption_text 設為 null，story_cards 設為 []，credits 設為 []。"
         )
@@ -599,7 +634,7 @@ class GeminiDirector(Director):
 1. 目標總長度：{duration_plan.target_duration_sec} 秒（請讓所有 clips 的 duration_sec 總和盡量等於 {duration_plan.target_duration_sec} 秒）。
 2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），請嚴格依照素材的拍攝時間（captured_at）先後順序排列，呈現真實旅途回憶動線。
 3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，避免連續出現相同場景；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 必須填寫真實景點或地名（可參考 spot_name、landmarks 或 location_clusters.place_name），嚴禁填入「早餐時段」「午餐時段」「晚餐時段」等時段名稱。
-4. 短片處理：若選中 type="video" 的素材，請設定合理的 start_sec 與 end_sec（區間長度需 >= 1.0 秒且不超過該影片的 duration_sec）。
+4. 短片處理：若選中 type="video" 的素材，請優先採用 recommended_start_sec ～ recommended_end_sec（長度維持 3.0～6.0 秒；若該影片原長短於 3.0 秒，則設定 start_sec=0.0 至原片完整結尾，不強制延長或循環）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
 6. 故事化中文字卡標題（重要）：請依本集真實景點、美食與氛圍，創作有故事感與回憶溫度的繁體中文主標題 title（≤ 18 字）與副標題 subtitle（≤ 24 字，可含日期與路線），取代生硬的英文或預設參考「{title} / {subtitle}」，並避開前幾集用過的標題。{scenic_instruction}{story_card_instruction}
 9. 旅程記憶壓縮（updated_story_summary）：請結合【前情提要】與本集新發生的亮點（關鍵景點、吃過的餐廳美食、搞笑事件或任務冠軍），輸出更新後的「按日／按集條列式」繁體中文旅程記憶摘要（400～600 字以內，每集約 1～2 句精煉重點，供下一集延續敘事）。{memory_section}
@@ -638,23 +673,35 @@ class GeminiDirector(Director):
         last_err: Optional[Exception] = None
         response = None
         for candidate_model in self.model_chain:
-            try:
-                print(f"[Director] Trying Gemini model: {candidate_model}")
-                response = client.models.generate_content(
-                    model=candidate_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=EditDecisionList,
-                        temperature=0.4,
-                    ),
-                )
-                self.last_model_used = candidate_model
-                print(f"[Director] Success with model: {candidate_model}")
+            for attempt in range(self.max_retries + 1):
+                try:
+                    print(f"[Director] Trying Gemini model: {candidate_model}")
+                    response = client.models.generate_content(
+                        model=candidate_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=EditDecisionList,
+                            temperature=0.4,
+                        ),
+                    )
+                    self.last_model_used = candidate_model
+                    print(f"[Director] Success with model: {candidate_model}")
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if is_retryable_gemini_error(exc) and attempt < self.max_retries:
+                        print(
+                            f"[Director] Model {candidate_model} hit transient error ({exc}); "
+                            f"retrying in {self.retry_delay_sec:.1f}s..."
+                        )
+                        if self.retry_delay_sec > 0:
+                            time.sleep(self.retry_delay_sec)
+                        continue
+                    print(f"[Director] Model {candidate_model} failed ({type(exc).__name__}: {exc}), trying fallback...")
+                    break
+            if response is not None:
                 break
-            except Exception as exc:
-                last_err = exc
-                print(f"[Director] Model {candidate_model} failed ({type(exc).__name__}: {exc}), trying fallback...")
 
         if response is None:
             raise RuntimeError(f"All Gemini models failed: {self.model_chain}") from last_err

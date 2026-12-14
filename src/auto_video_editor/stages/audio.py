@@ -3,11 +3,12 @@ from __future__ import annotations
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Optional
 
 import librosa
 import numpy as np
 
-from ..models import AudioPlan, EditDecisionList
+from ..models import AudioPlan, EditDecisionList, MediaItem
 
 
 def load_audio_mono(audio_path: Path, sr: int = 22050) -> tuple[np.ndarray, int]:
@@ -129,6 +130,7 @@ def analyze_audio_and_snap_edl(
     music_path: Path,
     min_clip_sec: float = 1.0,
     music_credit: str = "",
+    media_map: Optional[dict[str, MediaItem]] = None,
 ) -> AudioPlan:
     """Stage 4: Extract highest-energy BGM segment and snap EDL clip cuts to beats."""
     sr = 22050
@@ -159,9 +161,26 @@ def analyze_audio_and_snap_edl(
     snapped = snap_durations_to_beats(raw_durations, beat_times, clips_target, min_clip_sec=min_clip_sec)
 
     for clip, new_dur in zip(edl.clips, snapped):
-        clip.duration_sec = new_dur
         if clip.media_type == "video":
-            clip.end_sec = round(clip.start_sec + new_dur, 3)
+            raw_dur = (
+                float(media_map[clip.media_id].duration_sec)
+                if (media_map and clip.media_id in media_map)
+                else 0.0
+            )
+            if raw_dur > 0.0:
+                if raw_dur <= 3.0:
+                    clip.start_sec = 0.0
+                    clip.end_sec = round(max(0.1, raw_dur), 3)
+                    clip.duration_sec = clip.end_sec
+                    continue
+                max_avail = max(0.1, raw_dur - clip.start_sec)
+                capped = min(new_dur, max_avail, 6.0)
+                clip.duration_sec = round(max(min(2.0, max_avail), capped), 3)
+            else:
+                clip.duration_sec = round(min(new_dur, 6.0), 3)
+            clip.end_sec = round(clip.start_sec + clip.duration_sec, 3)
+        else:
+            clip.duration_sec = new_dur
 
     return AudioPlan(
         music_id=edl.music_id,

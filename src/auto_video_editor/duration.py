@@ -4,7 +4,8 @@ import math
 from typing import Optional
 
 from .config import PACE_AVG_SECONDS
-from .models import DurationPlan, PaceType
+from .models import DurationPlan, MediaItem, PaceType, VisionFeatures
+from .stages.video_selector import compute_fallback_video_segment
 
 
 def resolve_auto_duration(
@@ -53,6 +54,83 @@ def plan_duration(
         pace=pace,
         avg_clip_sec=avg_clip_sec,
         target_clip_count=target_clip_count,
+        min_clips=min_clips,
+        max_clips=max_clips,
+        candidate_pool_size=candidate_pool_size,
+    )
+
+
+def plan_dynamic_duration(
+    candidates: list[MediaItem],
+    features: dict[str, VisionFeatures],
+    pace: PaceType = "balanced",
+    min_assets: int = 15,
+    min_duration_sec: float = 25.0,
+    max_duration_sec: float = 95.0,
+    estimated_map_transitions: int = 0,
+) -> Optional[DurationPlan]:
+    """
+    Scheme A dynamic duration planner (25s-95s):
+    Smoothly sizes clip count to candidate pool, then sums photo pace durations +
+    planned video segment lengths (3-6s or <3s full) + map transitions within [25s, 95s].
+    """
+    n = len(candidates)
+    if n < min_assets:
+        return None
+
+    avg_clip_sec = PACE_AVG_SECONDS[pace]
+    target_clip_count = max(min(12, n), min(min(34, n), round(n * 0.7)))
+
+    def _item_score(m: MediaItem) -> float:
+        feat = features.get(m.media_id)
+        return float(feat.overall_score) if feat else 0.5
+
+    def _item_dur(m: MediaItem) -> float:
+        if m.media_type != "video":
+            return avg_clip_sec
+        feat = features.get(m.media_id)
+        if (
+            feat is not None
+            and feat.recommended_start_sec is not None
+            and feat.recommended_end_sec is not None
+            and feat.recommended_end_sec > feat.recommended_start_sec
+        ):
+            return float(feat.recommended_end_sec - feat.recommended_start_sec)
+        s, e = compute_fallback_video_segment(m.duration_sec)
+        return max(0.1, e - s)
+
+    ranked = sorted(candidates, key=_item_score, reverse=True)
+    selected = ranked[:target_clip_count]
+    maps_budget = max(0, int(estimated_map_transitions)) * 2.2
+
+    def _total_sec(pool: list[MediaItem]) -> float:
+        return sum(_item_dur(m) for m in pool) + maps_budget
+
+    # Trim lowest-scoring photos first if natural sum exceeds max_duration_sec
+    while _total_sec(selected) > max_duration_sec and len(selected) > min(8, len(selected)):
+        photo_idx = None
+        for idx in range(len(selected) - 1, -1, -1):
+            if selected[idx].media_type != "video":
+                photo_idx = idx
+                break
+        if photo_idx is not None:
+            selected.pop(photo_idx)
+        else:
+            selected.pop()
+
+    final_count = len(selected)
+    raw_total = _total_sec(selected)
+    target_duration_sec = round(min(max_duration_sec, max(min_duration_sec, raw_total)), 2)
+
+    min_clips = max(1, final_count - 1)
+    max_clips = min(n, max(final_count, final_count + 2))
+    candidate_pool_size = min(n, max(30, math.ceil(final_count * 2.5)))
+
+    return DurationPlan(
+        target_duration_sec=target_duration_sec,
+        pace=pace,
+        avg_clip_sec=avg_clip_sec,
+        target_clip_count=final_count,
         min_clips=min_clips,
         max_clips=max_clips,
         candidate_pool_size=candidate_pool_size,

@@ -177,7 +177,7 @@ def test_sanitize_edl_sanitizes_story_cards_anonymity_and_award_badges(tmp_path:
     # Copy before first in-place sanitize
     edl2 = edl.model_copy(deep=True)
 
-    # Quote card dropped regardless of text-only quote count; time-slot labels stripped/replaced by spot_name
+    # Both quote and menu standalone story cards are stripped; time-slot labels stripped/replaced by spot_name
     few_quotes = [QuoteEntry(id="q1", text="留言一"), QuoteEntry(id="q2", text="留言二")]
     sanitized = _sanitize_edl(edl, items, feats, [], plan, enable_captions=True, quotes=few_quotes, menus=menus)
     assert [c.media_id for c in sanitized.clips] == ["m1", "m2"]
@@ -186,19 +186,16 @@ def test_sanitize_edl_sanitizes_story_cards_anonymity_and_award_badges(tmp_path:
     assert sanitized.clips[0].award_badge is None
     assert sanitized.clips[0].caption_text == "白良濱夕陽超美！"
     assert sanitized.credits == []
-    assert len(sanitized.story_cards) == 1
-    assert sanitized.story_cards[0].card_type == "menu"
-    assert sanitized.story_cards[0].background_image_path == menu_img
+    assert sanitized.story_cards == []
 
-    # Even with >= 3 text-only quotes -> quote card wall is disabled
+    # Even with >= 3 text-only quotes -> story cards remain empty
     many_quotes = [
         QuoteEntry(id="q1", text="等兩小時半的湯咖哩到底多好吃"),
         QuoteEntry(id="q2", text="外面零下十度但冰還是要吃"),
         QuoteEntry(id="q3", text="到底在嗆什麼啦樓下輸贏"),
     ]
     sanitized2 = _sanitize_edl(edl2, items, feats, [], plan, enable_captions=True, quotes=many_quotes, menus=menus)
-    quote_cards = [c for c in sanitized2.story_cards if c.card_type == "quote"]
-    assert len(quote_cards) == 0
+    assert sanitized2.story_cards == []
 
 
 def test_renderer_renders_themed_cards_menu_bg_and_map_transition(tmp_path: Path, monkeypatch):
@@ -286,9 +283,12 @@ def test_renderer_renders_themed_cards_menu_bg_and_map_transition(tmp_path: Path
         map_tile_source="offline",
     )
     assert out_mp4.is_file() and out_mp4.stat().st_size > 0
-    # Quote card skipped; renders photo (1.5s) + menu card (2.0s) + map transition (1.8s) = ~5.3s
-    assert 5.0 <= dur < 6.5
-    assert not any("雪國構圖王" in t or "任務大賞" in t for t in drawn_texts)
+    # Quote & menu cards both skipped; renders photo (1.5s) + map transition (1.8s) = ~3.3s
+    assert 2.8 <= dur < 4.5
+    assert not any(
+        "雪國構圖王" in t or "任務大賞" in t or "湯咖哩名店" in t or "招牌雞腿湯咖哩" in t
+        for t in drawn_texts
+    )
 
 
 def test_build_map_transitions_unlimited_cumulative_and_no_prefix(tmp_path: Path, monkeypatch):
