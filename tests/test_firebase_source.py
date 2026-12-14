@@ -314,3 +314,115 @@ def test_publish_highlight_result_persists_incremental_state(tmp_path: Path):
     assert state["consumedMenuIds"] == ["menu-1"]
     assert "湯咖哩" in state["tripStorySummary"]
     assert state["pastTitles"] == ["雪國湯咖哩遠征記"]
+
+
+def test_exclude_consumed_explicit_dates_and_ready_doc_dedup(tmp_path: Path):
+    from auto_video_editor.stages.firebase_source import (
+        HIGHLIGHT_STATE_DOC_ID,
+        _collect_trip_highlight_inputs,
+        load_highlight_state,
+        publish_highlight_result,
+    )
+
+    quotes = [
+        {"id": "q1", "dateKey": "2026-12-12", "text": "Day2 quote 1", "media": [{"storagePath": "trips/t/media/q1.jpg"}]},
+        {"id": "q2", "dateKey": "2026-12-12", "text": "Day2 quote 2", "media": [{"storagePath": "trips/t/media/q2.jpg"}]},
+    ]
+    missions = [
+        {
+            "id": "m1",
+            "dateKey": "2026-12-12",
+            "spotName": "午餐時段",
+            "submissions": [
+                {"author": "Alice", "storagePath": "trips/t/media/m_used.jpg"},
+                {"author": "Bob", "storagePath": "trips/t/media/m_new.jpg"},
+            ],
+        }
+    ]
+    # Explicit date_keys run (incremental=False) with exclude_consumed=True must skip prior episode items
+    entries, q_out, _ = _collect_trip_highlight_inputs(
+        quotes_docs=quotes,
+        missions_docs=missions,
+        menus_docs=[],
+        date_keys={"2026-12-12"},
+        consumed_storage_paths={"trips/t/media/q1.jpg", "trips/t/media/m_used.jpg"},
+        consumed_quote_ids={"q1"},
+        incremental=False,
+        exclude_consumed=True,
+    )
+    assert [e["storage_path"] for e in entries] == ["trips/t/media/q2.jpg", "trips/t/media/m_new.jpg"]
+    assert [q.id for q in q_out] == ["q2"]
+    assert entries[1]["spot_name"] is None  # "午餐時段" sanitized out
+
+    # Mock Firestore collection where _state is missing/stale, but 2026-12-11 ready doc records usedStoragePaths
+    fake_docs = {
+        "2026-12-11": {
+            "dateKey": "2026-12-11",
+            "status": "ready",
+            "usedStoragePaths": ["trips/t/media/ep1_a.jpg"],
+            "scannedStoragePaths": ["trips/t/media/ep1_b.jpg"],
+        },
+        "2026-12-12": {
+            "dateKey": "2026-12-12",
+            "status": "ready",
+            "usedStoragePaths": ["trips/t/media/ep2_self.jpg"],
+        },
+        HIGHLIGHT_STATE_DOC_ID: {"consumedStoragePaths": ["trips/t/media/from_state.jpg"]},
+    }
+
+    class _FakeSnap:
+        def __init__(self, doc_id, data):
+            self.id = doc_id
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self):
+            return self._data
+
+    class _FakeDocRef:
+        def __init__(self, doc_id):
+            self._doc_id = doc_id
+
+        def get(self):
+            return _FakeSnap(self._doc_id, fake_docs.get(self._doc_id))
+
+        def set(self, payload, merge=True):
+            fake_docs[self._doc_id] = {**fake_docs.get(self._doc_id, {}), **payload} if merge else payload
+
+    class _FakeHighlightsCol:
+        def document(self, doc_id):
+            return _FakeDocRef(doc_id)
+
+        def stream(self):
+            return [_FakeSnap(k, v) for k, v in fake_docs.items()]
+
+    db = MagicMock()
+    db.collection.return_value.document.return_value.collection.return_value = _FakeHighlightsCol()
+
+    state = load_highlight_state(db, "t", exclude_date_key="2026-12-12")
+    assert set(state["consumedStoragePaths"]) == {
+        "trips/t/media/from_state.jpg",
+        "trips/t/media/ep1_a.jpg",
+        "trips/t/media/ep1_b.jpg",
+    }
+
+    video = tmp_path / "ep2.mp4"
+    video.write_bytes(b"mp4")
+    res = publish_highlight_result(
+        db=db,
+        storage_client=MagicMock(),
+        bucket_name="b",
+        trip_id="t",
+        target_date="2026-12-12",
+        covered_dates=["2026-12-12"],
+        report=PipelineReport(
+            status="rendered",
+            output_video_path=video,
+            selected_storage_paths=["trips/t/media/ep2_self.jpg"],
+        ),
+        title="Ep2",
+        subtitle="12/12",
+        scanned_storage_paths=["trips/t/media/ep2_self.jpg", "trips/t/media/ep2_extra.jpg"],
+    )
+    assert res["usedStoragePaths"] == ["trips/t/media/ep2_self.jpg"]
+    assert res["scannedStoragePaths"] == ["trips/t/media/ep2_self.jpg", "trips/t/media/ep2_extra.jpg"]

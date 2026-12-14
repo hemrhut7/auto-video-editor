@@ -85,6 +85,7 @@ class PipelineConfig:
     theme_bg_color: str = ""
     handdrawn_map_path: Optional[Path] = None
     handdrawn_map_bounds: Optional[dict[str, float]] = None
+    map_tile_source: Literal["osm", "handdrawn", "offline"] = "osm"
     enable_captions: bool = True
     enable_geocode: bool = False
     cluster_radius_m: float = 400.0

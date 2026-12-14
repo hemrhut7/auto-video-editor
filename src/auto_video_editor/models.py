@@ -35,6 +35,7 @@ class MediaItem(BaseModel):
     is_anonymous_quote: bool = False
     award_title: Optional[str] = None
     award_rank: Optional[int] = None
+    storage_path: Optional[str] = None
 
     @property
     def aspect_ratio(self) -> float:
@@ -134,6 +135,7 @@ class MapTransition(BaseModel):
     to_label: str = ""
     distance_km: float = 0.0
     duration_sec: float = 1.8
+    previous_segments: list[list[float]] = Field(default_factory=list)
 
 
 class SpotEntry(BaseModel):
@@ -238,3 +240,4 @@ class PipelineReport(BaseModel):
     subtitle: str = ""
     updated_story_summary: str = ""
     story_cards_count: int = 0
+    selected_storage_paths: list[str] = Field(default_factory=list)

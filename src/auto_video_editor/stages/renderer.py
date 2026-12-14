@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
 import math
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 try:
     import pillow_heif
@@ -25,16 +28,7 @@ from moviepy import (
 from moviepy.audio.fx import AudioFadeIn, AudioFadeOut, AudioLoop, MultiplyVolume
 from moviepy.video.fx import FadeIn, FadeOut, Loop
 
-from ..models import (
-    AudioPlan,
-    EDLClip,
-    EditDecisionList,
-    MapTransition,
-    MediaItem,
-    MotionType,
-    StoryCard,
-    VisionFeatures,
-)
+from .geo_context import sanitize_location_label
 
 
 def _parse_hex_rgb(hex_str: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -407,7 +401,7 @@ def _make_award_badge(
     """Render a theme-coordinated mission award pill badge at top-right."""
     pal = palette or _resolve_theme_palette()
     font = _load_font(font_path, 30)
-    label_text = f"任務大賞｜{award_text.strip()}"
+    label_text = award_text.strip()
     dummy = Image.new("RGBA", (10, 10))
     d = ImageDraw.Draw(dummy)
     bbox = d.textbbox((0, 0), label_text, font=font)
@@ -449,7 +443,7 @@ def _cover_resize_blurred(img_path: Path, target_w: int, target_h: int, darken: 
     im = im.crop((left, top, left + target_w, top + target_h))
     im = im.filter(ImageFilter.GaussianBlur(radius=14))
     arr = (np.asarray(im, dtype=np.float32) * darken).astype(np.uint8)
-    return Image.fromarray(arr, mode="RGB")
+    return Image.fromarray(arr)
 
 
 def _make_story_card_clip(
@@ -554,117 +548,445 @@ def _make_story_card_clip(
     )
 
 
+_TILE_SIZE = 256
+_OSM_TILE_URLS = (
+    "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+)
+
+
+def _lat_lng_to_world_px(lat: float, lng: float, zoom: int) -> tuple[float, float]:
+    world_px = _TILE_SIZE * (2 ** zoom)
+    wx = ((lng + 180.0) / 360.0) * world_px
+    sin_lat = min(max(math.sin(math.radians(lat)), -0.9999), 0.9999)
+    wy = (0.5 - math.log((1.0 + sin_lat) / (1.0 - sin_lat)) / (4.0 * math.pi)) * world_px
+    return wx, wy
+
+
+def _fetch_tile_image(z: int, x: int, y: int, cache_dir: Optional[Path]) -> Optional[Image.Image]:
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"osm_{z}_{x}_{y}.png"
+        if cache_file.is_file():
+            try:
+                with Image.open(cache_file) as im:
+                    return im.convert("RGB").resize((_TILE_SIZE, _TILE_SIZE), Image.Resampling.LANCZOS)
+            except Exception:
+                pass
+    for tmpl in _OSM_TILE_URLS:
+        url = tmpl.format(z=z, x=x, y=y)
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "auto-video-editor/0.3 (https://github.com/hemrhut7/auto-video-editor)"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw_bytes = resp.read()
+            if cache_dir is not None:
+                (cache_dir / f"osm_{z}_{x}_{y}.png").write_bytes(raw_bytes)
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                return im.convert("RGB").resize((_TILE_SIZE, _TILE_SIZE), Image.Resampling.LANCZOS)
+        except Exception:
+            continue
+    return None
+
+
+def _build_offline_grid_canvas(canvas_w: int, canvas_h: int, palette: dict) -> Image.Image:
+    base = Image.new("RGB", (canvas_w, canvas_h), palette["deep_bg"])
+    draw = ImageDraw.Draw(base, "RGBA")
+    accent = palette["accent_rgb"]
+    grid_rgba = (*accent, 34)
+    step = 140
+    for gx in range(0, canvas_w, step):
+        draw.line([(gx, 0), (gx, canvas_h)], fill=grid_rgba, width=2)
+    for gy in range(0, canvas_h, step):
+        draw.line([(0, gy), (canvas_w, gy)], fill=grid_rgba, width=2)
+    return base
+
+
+def _render_map_canvas(
+    points: list[tuple[float, float]],
+    canvas_w: int,
+    canvas_h: int,
+    palette: dict,
+    *,
+    tile_source: str = "osm",
+    cache_dir: Optional[Path] = None,
+    handdrawn_map_path: Optional[Path] = None,
+    handdrawn_bounds: Optional[dict[str, float]] = None,
+) -> tuple[Image.Image, Callable[[float, float], tuple[float, float]]]:
+    """Render map background canvas (OSM/Carto tiles, handdrawn map, or clean offline grid) + geo->px projector."""
+    pts = points or [(0.0, 0.0)]
+    if tile_source == "handdrawn" and handdrawn_map_path and Path(handdrawn_map_path).is_file() and handdrawn_bounds:
+        with Image.open(handdrawn_map_path) as raw_map:
+            map_img = raw_map.convert("RGB")
+        mw, mh = map_img.size
+        west, east = float(handdrawn_bounds["west"]), float(handdrawn_bounds["east"])
+        south, north = float(handdrawn_bounds["south"]), float(handdrawn_bounds["north"])
+        lon_span = max(east - west, 1e-6)
+        lat_span = max(north - south, 1e-6)
+
+        def _hd_px(lat: float, lng: float) -> tuple[float, float]:
+            px = ((lng - west) / lon_span) * mw
+            py = ((north - lat) / lat_span) * mh
+            return (min(max(px, 0.0), mw - 1.0), min(max(py, 0.0), mh - 1.0))
+
+        m_pts = [_hd_px(lat, lng) for lat, lng in pts]
+        xs, ys = [p[0] for p in m_pts], [p[1] for p in m_pts]
+        aspect = canvas_w / max(canvas_h, 1)
+        crop_w = max((max(xs) - min(xs)) * 2.0, mw * 0.38)
+        crop_h = max((max(ys) - min(ys)) * 2.0, crop_w / aspect)
+        crop_w = min(float(mw), max(crop_w, crop_h * aspect))
+        crop_h = min(float(mh), max(crop_h, crop_w / aspect))
+        cx, cy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+        left = min(max(cx - crop_w / 2.0, 0.0), max(0.0, mw - crop_w))
+        top = min(max(cy - crop_h / 2.0, 0.0), max(0.0, mh - crop_h))
+        cropped = map_img.crop((int(left), int(top), int(left + crop_w), int(top + crop_h)))
+        canvas = cropped.resize((canvas_w, canvas_h), Image.Resampling.LANCZOS)
+        sx, sy = canvas_w / max(crop_w, 1.0), canvas_h / max(crop_h, 1.0)
+        return canvas, (lambda lat, lng: ((_hd_px(lat, lng)[0] - left) * sx, (_hd_px(lat, lng)[1] - top) * sy))
+
+    chosen_z = 9
+    for z in range(15, 5, -1):
+        wpts = [_lat_lng_to_world_px(lat, lng, z) for lat, lng in pts]
+        wxs, wys = [p[0] for p in wpts], [p[1] for p in wpts]
+        if (max(wxs) - min(wxs)) <= canvas_w * 0.72 and (max(wys) - min(wys)) <= canvas_h * 0.62:
+            chosen_z = z
+            break
+
+    wpts = [_lat_lng_to_world_px(lat, lng, chosen_z) for lat, lng in pts]
+    wxs, wys = [p[0] for p in wpts], [p[1] for p in wpts]
+    center_wx = (min(wxs) + max(wxs)) / 2.0
+    center_wy = (min(wys) + max(wys)) / 2.0
+    origin_wx = center_wx - canvas_w / 2.0
+    origin_wy = center_wy - canvas_h / 2.0
+
+    def _merc_project(lat: float, lng: float) -> tuple[float, float]:
+        wx, wy = _lat_lng_to_world_px(lat, lng, chosen_z)
+        return (wx - origin_wx, wy - origin_wy)
+
+    if tile_source == "osm":
+        canvas = Image.new("RGB", (canvas_w, canvas_h), (232, 236, 240))
+        tx_min = math.floor(origin_wx / _TILE_SIZE)
+        tx_max = math.floor((origin_wx + canvas_w - 1) / _TILE_SIZE)
+        ty_min = math.floor(origin_wy / _TILE_SIZE)
+        ty_max = math.floor((origin_wy + canvas_h - 1) / _TILE_SIZE)
+        n_tiles = 2 ** chosen_z
+        tile_coords = [
+            (tx, tx % n_tiles, ty)
+            for tx in range(tx_min, tx_max + 1)
+            for ty in range(ty_min, ty_max + 1)
+            if 0 <= ty < n_tiles
+        ]
+        tiles_ok = 0
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            fetched = list(pool.map(lambda c: _fetch_tile_image(chosen_z, c[1], c[2], cache_dir), tile_coords))
+        for (tx, _wrapped_tx, ty), tile_im in zip(tile_coords, fetched):
+            if tile_im is not None:
+                paste_x = int(round(tx * _TILE_SIZE - origin_wx))
+                paste_y = int(round(ty * _TILE_SIZE - origin_wy))
+                canvas.paste(tile_im, (paste_x, paste_y))
+                tiles_ok += 1
+        if tiles_ok > 0:
+            return canvas, _merc_project
+        if handdrawn_map_path and Path(handdrawn_map_path).is_file() and handdrawn_bounds:
+            return _render_map_canvas(
+                pts,
+                canvas_w,
+                canvas_h,
+                palette,
+                tile_source="handdrawn",
+                handdrawn_map_path=handdrawn_map_path,
+                handdrawn_bounds=handdrawn_bounds,
+            )
+
+    return _build_offline_grid_canvas(canvas_w, canvas_h, palette), _merc_project
+
+
+def _apply_japanese_map_grade(canvas: Image.Image) -> Image.Image:
+    """Apply soft Japanese-magazine color grading (low saturation, warm ivory tint, soft vignette)."""
+    graded = ImageEnhance.Color(canvas).enhance(0.58)
+    graded = ImageEnhance.Contrast(graded).enhance(1.04)
+    arr = np.asarray(graded, dtype=np.float32)
+    # Gentle warm-ivory paper wash (~12%)
+    warm = np.array([248.0, 241.0, 228.0], dtype=np.float32)
+    arr = arr * 0.88 + warm * 0.12
+    # Soft radial vignette (edges gently dimmed to ~0.84)
+    h, w = arr.shape[:2]
+    yy, xx = np.ogrid[:h, :w]
+    nx = (xx - w * 0.5) / max(w * 0.5, 1.0)
+    ny = (yy - h * 0.5) / max(h * 0.5, 1.0)
+    r2 = np.clip((nx * nx + ny * ny) * 0.5, 0.0, 1.0)
+    vignette = 1.0 - 0.16 * (r2 ** 1.4)
+    arr = np.clip(arr * vignette[..., None], 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(arr)
+
+
+def _sample_arc_points(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    steps: int = 48,
+    bend: float = 0.14,
+) -> list[tuple[float, float]]:
+    """Sample a gentle upward-curving quadratic Bezier arc between p1 and p2."""
+    dx = p2[0] - p1[0]
+    dy = p2[1] - p1[1]
+    dist = math.hypot(dx, dy)
+    if dist < 1e-3:
+        return [p1, p2]
+    nx, ny = -dy / dist, dx / dist
+    if ny > 0 or (abs(ny) < 1e-6 and nx > 0):
+        nx, ny = -nx, -ny
+    cx = (p1[0] + p2[0]) * 0.5 + nx * dist * bend
+    cy = (p1[1] + p2[1]) * 0.5 + ny * dist * bend
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        u = i / steps
+        inv = 1.0 - u
+        x = inv * inv * p1[0] + 2.0 * inv * u * cx + u * u * p2[0]
+        y = inv * inv * p1[1] + 2.0 * inv * u * cy + u * u * p2[1]
+        pts.append((x, y))
+    return pts
+
+
+def _slice_polyline(pts: list[tuple[float, float]], prog: float) -> list[tuple[float, float]]:
+    """Slice a sampled polyline continuously at fraction prog in [0, 1]."""
+    if len(pts) < 2 or prog <= 0.0:
+        return [pts[0]]
+    if prog >= 1.0:
+        return list(pts)
+    f = prog * (len(pts) - 1)
+    idx = min(int(f), len(pts) - 2)
+    frac = f - idx
+    ax, ay = pts[idx]
+    bx, by = pts[idx + 1]
+    head = (ax + (bx - ax) * frac, ay + (by - ay) * frac)
+    return pts[: idx + 1] + [head]
+
+
+def _draw_dashed_polyline(
+    draw: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    *,
+    fill: tuple[int, int, int, int],
+    width: int,
+    dash_len: float = 24.0,
+    gap_len: float = 16.0,
+) -> None:
+    """Draw evenly spaced dashes along an arbitrary polyline/curve."""
+    if len(pts) < 2:
+        return
+    period = dash_len + gap_len
+    acc = 0.0
+    for (ax, ay), (bx, by) in zip(pts[:-1], pts[1:]):
+        seg_len = math.hypot(bx - ax, by - ay)
+        if seg_len < 1e-4:
+            continue
+        pos = 0.0
+        while pos < seg_len:
+            phase = (acc + pos) % period
+            if phase < dash_len:
+                step = min(dash_len - phase, seg_len - pos)
+                t0 = pos / seg_len
+                t1 = (pos + step) / seg_len
+                draw.line(
+                    [(ax + (bx - ax) * t0, ay + (by - ay) * t0), (ax + (bx - ax) * t1, ay + (by - ay) * t1)],
+                    fill=fill,
+                    width=width,
+                )
+            else:
+                step = min(period - phase, seg_len - pos)
+            pos += max(step, 1e-3)
+        acc += seg_len
+
+
+def _draw_map_pin_label(
+    draw: ImageDraw.ImageDraw,
+    pt: tuple[float, float],
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    border_rgb: tuple[int, int, int],
+    *,
+    align_above: bool = True,
+    alpha_scale: float = 1.0,
+    canvas_w: int = 1600,
+    canvas_h: int = 3000,
+) -> None:
+    """Draw a sleek frosted-cream pin label pill next to a route endpoint."""
+    if not text or alpha_scale <= 0.02:
+        return
+    bb = draw.textbbox((0, 0), text, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    pad_x, pad_y = 18, 10
+    bw, bh = tw + pad_x * 2, th + pad_y * 2
+    bx = min(max(pt[0] - bw / 2.0, 24.0), max(24.0, canvas_w - bw - 24.0))
+    raw_by = (pt[1] - bh - 26.0) if align_above else (pt[1] + 26.0)
+    by = min(max(raw_by, 24.0), max(24.0, canvas_h - bh - 24.0))
+    fill_a = int(round(234 * alpha_scale))
+    edge_a = int(round(190 * alpha_scale))
+    txt_a = int(round(248 * alpha_scale))
+    draw.rounded_rectangle(
+        [(bx, by), (bx + bw, by + bh)],
+        radius=16,
+        fill=(252, 249, 242, fill_a),
+        outline=(*border_rgb, edge_a),
+        width=2,
+    )
+    draw.text((bx + pad_x, by + pad_y - 2), text, font=font, fill=(38, 42, 52, txt_a))
+
+
 def _make_map_transition_clip(
     transition: MapTransition,
-    handdrawn_map_path: Path,
-    bounds: dict[str, float],
-    target_w: int,
-    target_h: int,
-    font_path: Optional[Path],
+    handdrawn_map_path: Optional[Path] = None,
+    bounds: Optional[dict[str, float]] = None,
+    target_w: int = 1080,
+    target_h: int = 1920,
+    font_path: Optional[Path] = None,
     palette: Optional[dict] = None,
+    *,
+    map_tile_source: str = "osm",
+    map_tile_cache_dir: Optional[Path] = None,
+    route_style: str = "arc",
 ) -> VideoClip:
-    """Render a 1.8s animated route transition on the trip's handdrawn map."""
+    """Render a Japanese-magazine toned map transition with curved route, ripple pulse, and smooth zoom-in."""
     pal = palette or _resolve_theme_palette()
-    with Image.open(handdrawn_map_path) as raw_map:
-        map_img = raw_map.convert("RGB")
-    mw, mh = map_img.size
+    oversample = 1.60
+    base_w = int(round(target_w * oversample))
+    base_h = int(round(target_h * oversample))
 
-    west, east = float(bounds["west"]), float(bounds["east"])
-    south, north = float(bounds["south"]), float(bounds["north"])
-    lon_span = max(east - west, 1e-6)
-    lat_span = max(north - south, 1e-6)
+    all_points: list[tuple[float, float]] = [
+        (transition.from_lat, transition.from_lng),
+        (transition.to_lat, transition.to_lng),
+    ]
+    for seg in (transition.previous_segments or []):
+        if len(seg) >= 4:
+            all_points.append((float(seg[0]), float(seg[1])))
+            all_points.append((float(seg[2]), float(seg[3])))
 
-    def _geo_to_px(lat: float, lng: float) -> tuple[float, float]:
-        px = ((lng - west) / lon_span) * mw
-        py = ((north - lat) / lat_span) * mh
-        return (min(max(px, 0.0), mw - 1.0), min(max(py, 0.0), mh - 1.0))
+    base_canvas, project_fn = _render_map_canvas(
+        all_points,
+        base_w,
+        base_h,
+        pal,
+        tile_source=map_tile_source,
+        cache_dir=map_tile_cache_dir,
+        handdrawn_map_path=handdrawn_map_path,
+        handdrawn_bounds=bounds,
+    )
 
-    x1_m, y1_m = _geo_to_px(transition.from_lat, transition.from_lng)
-    x2_m, y2_m = _geo_to_px(transition.to_lat, transition.to_lng)
+    if map_tile_source == "osm":
+        base_canvas = _apply_japanese_map_grade(base_canvas)
 
-    # Compute portrait crop window covering both points with generous padding
-    aspect = target_w / max(target_h, 1)
-    dx = abs(x2_m - x1_m)
-    dy = abs(y2_m - y1_m)
-    crop_w = max(dx * 2.1, mw * 0.36)
-    crop_h = max(dy * 2.1, crop_w / aspect)
-    crop_w = max(crop_w, crop_h * aspect)
-    if crop_w > mw:
-        crop_w = float(mw)
-        crop_h = min(float(mh), crop_w / aspect)
-    if crop_h > mh:
-        crop_h = float(mh)
-        crop_w = min(float(mw), crop_h * aspect)
+    static_oversampled = base_canvas.convert("RGBA")
 
-    cx = (x1_m + x2_m) / 2.0
-    cy = (y1_m + y2_m) / 2.0
-    left = min(max(cx - crop_w / 2.0, 0.0), max(0.0, mw - crop_w))
-    top = min(max(cy - crop_h / 2.0, 0.0), max(0.0, mh - crop_h))
+    # Draw previous cumulative path segments as subtle muted dashed arcs
+    if transition.previous_segments:
+        prev_draw = ImageDraw.Draw(static_oversampled, "RGBA")
+        for seg in transition.previous_segments:
+            if len(seg) < 4:
+                continue
+            sp1 = project_fn(float(seg[0]), float(seg[1]))
+            sp2 = project_fn(float(seg[2]), float(seg[3]))
+            prev_arc = _sample_arc_points(sp1, sp2, steps=36, bend=0.14)
+            _draw_dashed_polyline(prev_draw, prev_arc, fill=(96, 102, 114, 155), width=5, dash_len=14.0, gap_len=12.0)
+            prev_draw.ellipse([(sp1[0] - 7, sp1[1] - 7), (sp1[0] + 7, sp1[1] + 7)], fill=(96, 102, 114, 195))
+            prev_draw.ellipse([(sp2[0] - 7, sp2[1] - 7), (sp2[0] + 7, sp2[1] + 7)], fill=(96, 102, 114, 195))
 
-    cropped = map_img.crop((int(left), int(top), int(left + crop_w), int(top + crop_h)))
-    base_canvas = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
-    # Subtle darken for crisp route contrast
-    base_arr = (np.asarray(base_canvas, dtype=np.float32) * 0.86).astype(np.uint8)
-    base_rgba = Image.fromarray(base_arr, mode="RGB").convert("RGBA")
+    p1 = project_fn(transition.from_lat, transition.from_lng)
+    p2 = project_fn(transition.to_lat, transition.to_lng)
+    arc_pts = _sample_arc_points(p1, p2, steps=48, bend=0.14)
 
-    sx = target_w / max(crop_w, 1.0)
-    sy = target_h / max(crop_h, 1.0)
-    p1 = ((x1_m - left) * sx, (y1_m - top) * sy)
-    p2 = ((x2_m - left) * sx, (y2_m - top) * sy)
-
-    # Pre-render static bottom route label pill
-    label_font = _load_font(font_path, 34)
-    if transition.from_label and transition.to_label and transition.from_label != transition.to_label:
-        route_text = f"{transition.from_label} ➔ {transition.to_label} · {transition.distance_km:.0f} km"
-    elif transition.to_label:
-        route_text = f"前往 {transition.to_label} · {transition.distance_km:.0f} km"
+    # Clean bottom distance pill in frosted Japanese cream style
+    from_lbl = sanitize_location_label(transition.from_label)
+    to_lbl = sanitize_location_label(transition.to_label)
+    dist_str = f"{transition.distance_km:.0f} km" if transition.distance_km >= 10 else f"{transition.distance_km:.1f} km"
+    if from_lbl and to_lbl and from_lbl != to_lbl:
+        route_text = f"{from_lbl} → {to_lbl} · {dist_str}"
+    elif to_lbl:
+        route_text = f"{to_lbl} · {dist_str}"
+    elif from_lbl:
+        route_text = f"{from_lbl} · {dist_str}"
     else:
-        route_text = f"旅途移動 · {transition.distance_km:.0f} km"
+        route_text = dist_str
 
-    static_layer = base_rgba.copy()
-    sdraw = ImageDraw.Draw(static_layer)
-    bb = sdraw.textbbox((0, 0), route_text, font=label_font)
+    active_rgb = _blend_rgb(pal["accent_rgb"], (198, 86, 68), 0.72)
+
+    pill_overlay = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(pill_overlay)
+    label_font = _load_font(font_path, 34)
+    pin_font = _load_font(font_path, 30)
+    bb = pdraw.textbbox((0, 0), route_text, font=label_font)
     tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    pad_x, pad_y = 34, 18
+    pad_x, pad_y = 36, 18
     box_w = min(target_w - 80, tw + pad_x * 2)
     box_h = th + pad_y * 2
     bx = (target_w - box_w) // 2
     by = target_h - 240 - box_h
-    sdraw.rounded_rectangle(
+    pdraw.rounded_rectangle(
         [(bx, by), (bx + box_w, by + box_h)],
-        radius=24,
-        fill=pal["pill_rgba"],
-        outline=pal["accent_rgba"],
+        radius=26,
+        fill=(252, 249, 242, 224),
+        outline=(*active_rgb, 175),
         width=2,
     )
-    sdraw.text((bx + (box_w - tw) // 2, by + pad_y - 2), route_text, font=label_font, fill=pal["text_rgba"])
+    pdraw.text((bx + max(pad_x, (box_w - tw) // 2), by + pad_y - 2), route_text, font=label_font, fill=(38, 42, 52, 248))
 
-    dur = max(1.2, float(transition.duration_sec or 1.8))
-    accent_rgb = pal["accent_rgb"]
+    dur = max(1.2, float(transition.duration_sec or 2.2))
+    target_cx = p1[0] * 0.35 + p2[0] * 0.65
+    target_cy = p1[1] * 0.35 + p2[1] * 0.65
+    from_above = p1[1] < p2[1]
 
     def _make_frame(t: float) -> np.ndarray:
         raw_p = min(max((t - 0.15) / max(dur - 0.35, 0.2), 0.0), 1.0)
         prog = 0.5 - 0.5 * math.cos(math.pi * raw_p)
-        frame = static_layer.copy()
-        draw = ImageDraw.Draw(frame)
+        frame = static_oversampled.copy()
+        draw = ImageDraw.Draw(frame, "RGBA")
 
-        cur_x = p1[0] + (p2[0] - p1[0]) * prog
-        cur_y = p1[1] + (p2[1] - p1[1]) * prog
+        active_slice = _slice_polyline(arc_pts, prog)
+        cur_x, cur_y = active_slice[-1]
 
-        # Subtle full preview track + bright progressive active track
-        draw.line([p1, p2], fill=(255, 255, 255, 95), width=6)
-        draw.line([p1, (cur_x, cur_y)], fill=(*accent_rgb, 245), width=10)
+        # Faint dashed preview arc + active curved route (solid arc or dashed footprint trail)
+        _draw_dashed_polyline(draw, arc_pts, fill=(*active_rgb, 72), width=5, dash_len=14.0, gap_len=12.0)
+        if len(active_slice) >= 2:
+            if route_style == "dashed_trail":
+                _draw_dashed_polyline(draw, active_slice, fill=(255, 255, 255, 232), width=15, dash_len=24.0, gap_len=16.0)
+                _draw_dashed_polyline(draw, active_slice, fill=(*active_rgb, 246), width=9, dash_len=24.0, gap_len=16.0)
+            else:
+                draw.line(active_slice, fill=(255, 255, 255, 232), width=15, joint="curve")
+                draw.line(active_slice, fill=(*active_rgb, 246), width=9, joint="curve")
 
-        # Start marker (A)
-        draw.ellipse([(p1[0] - 13, p1[1] - 13), (p1[0] + 13, p1[1] + 13)], fill=(255, 255, 255, 240), outline=(*accent_rgb, 255), width=4)
-        # Destination marker (B)
-        end_r = 16 if prog >= 0.95 else 11
-        draw.ellipse([(p2[0] - end_r, p2[1] - end_r), (p2[0] + end_r, p2[1] + end_r)], fill=(*accent_rgb, 235), outline=(255, 255, 255, 245), width=3)
-        # Moving glowing head
-        draw.ellipse([(cur_x - 20, cur_y - 20), (cur_x + 20, cur_y + 20)], fill=(*accent_rgb, 95))
-        draw.ellipse([(cur_x - 11, cur_y - 11), (cur_x + 11, cur_y + 11)], fill=(255, 255, 255, 255))
+        # Expanding ripple pulse at destination when arriving
+        if prog > 0.78:
+            rip_t = (prog - 0.78) / 0.22
+            rip_r = int(round(18 + 38 * rip_t))
+            rip_a = int(round(190 * (1.0 - rip_t)))
+            draw.ellipse([(p2[0] - rip_r, p2[1] - rip_r), (p2[0] + rip_r, p2[1] + rip_r)], outline=(*active_rgb, rip_a), width=4)
 
-        return np.asarray(frame.convert("RGB"), dtype=np.uint8)
+        draw.ellipse([(p1[0] - 13, p1[1] - 13), (p1[0] + 13, p1[1] + 13)], fill=(252, 249, 242, 250), outline=(*active_rgb, 245), width=4)
+        end_r = 17 if prog >= 0.95 else 12
+        draw.ellipse([(p2[0] - end_r, p2[1] - end_r), (p2[0] + end_r, p2[1] + end_r)], fill=(*active_rgb, 246), outline=(252, 249, 242, 252), width=4)
+        draw.ellipse([(cur_x - 20, cur_y - 20), (cur_x + 20, cur_y + 20)], fill=(*active_rgb, 95))
+        draw.ellipse([(cur_x - 10, cur_y - 10), (cur_x + 10, cur_y + 10)], fill=(255, 255, 255, 255))
+
+        # On-map frosted place pin tags
+        if from_lbl:
+            _draw_map_pin_label(draw, p1, from_lbl, pin_font, active_rgb, align_above=not from_above, alpha_scale=1.0, canvas_w=base_w, canvas_h=base_h)
+        if to_lbl and to_lbl != from_lbl:
+            to_alpha = min(max((prog - 0.25) / 0.45, 0.35), 1.0)
+            _draw_map_pin_label(draw, p2, to_lbl, pin_font, active_rgb, align_above=not from_above, alpha_scale=to_alpha, canvas_w=base_w, canvas_h=base_h)
+
+        # Smooth zoom-in toward active segment / destination
+        zoom = 1.0 + 0.42 * prog
+        win_w = min(float(base_w), max(float(target_w), base_w / zoom))
+        win_h = min(float(base_h), max(float(target_h), base_h / zoom))
+        view_cx = (base_w / 2.0) * (1.0 - prog) + target_cx * prog
+        view_cy = (base_h / 2.0) * (1.0 - prog) + target_cy * prog
+        left = min(max(view_cx - win_w / 2.0, 0.0), max(0.0, base_w - win_w))
+        top = min(max(view_cy - win_h / 2.0, 0.0), max(0.0, base_h - win_h))
+
+        cropped = frame.crop((int(round(left)), int(round(top)), int(round(left + win_w)), int(round(top + win_h))))
+        resized = cropped.resize((target_w, target_h), Image.Resampling.BILINEAR)
+        composed = Image.alpha_composite(resized, pill_overlay).convert("RGB")
+        return np.asarray(composed, dtype=np.uint8)
 
     return (
         VideoClip(_make_frame, duration=dur)
@@ -847,28 +1169,27 @@ def render_highlight_video(
     theme_bg_color: str = "",
     handdrawn_map_path: Optional[Path] = None,
     handdrawn_map_bounds: Optional[dict[str, float]] = None,
+    map_tile_source: str = "osm",
+    map_tile_cache_dir: Optional[Path] = None,
 ) -> float:
     """Stage 5: Render the final 1080x1920 highlight video with trip theme colors, story cards, map transitions, award badges, and ducked BGM."""
     palette = _resolve_theme_palette(theme_primary_color, theme_bg_color)
     cleanup_clips: list = []
     video_clips: list[VideoClip] = []
     landmark_overlays: list[ImageClip] = []
-    award_overlays: list[ImageClip] = []
     caption_overlays: list[ImageClip] = []
     video_audio_tracks: list = []
     duck_intervals: list[tuple[float, float]] = []
 
     cards_by_index: dict[int, list[StoryCard]] = {}
     for card in (edl.story_cards or []):
+        if card.card_type == "quote":
+            continue
         cards_by_index.setdefault(int(card.after_clip_index), []).append(card)
 
     maps_by_index: dict[int, list[MapTransition]] = {}
-    has_valid_map = bool(
-        handdrawn_map_path and Path(handdrawn_map_path).is_file() and handdrawn_map_bounds
-    )
-    if has_valid_map:
-        for mt in (edl.map_transitions or []):
-            maps_by_index.setdefault(int(mt.after_clip_index), []).append(mt)
+    for mt in (edl.map_transitions or []):
+        maps_by_index.setdefault(int(mt.after_clip_index), []).append(mt)
 
     try:
         current_time = 0.0
@@ -878,12 +1199,14 @@ def render_highlight_video(
             for mt in maps_by_index.get(idx_key, []):
                 map_clip = _make_map_transition_clip(
                     mt,
-                    handdrawn_map_path=Path(handdrawn_map_path),
+                    handdrawn_map_path=Path(handdrawn_map_path) if handdrawn_map_path else None,
                     bounds=handdrawn_map_bounds,
                     target_w=target_w,
                     target_h=target_h,
                     font_path=font_path,
                     palette=palette,
+                    map_tile_source=map_tile_source,
+                    map_tile_cache_dir=map_tile_cache_dir,
                 )
                 video_clips.append(map_clip)
                 cleanup_clips.append(map_clip)
@@ -926,17 +1249,6 @@ def render_highlight_video(
                 )
                 landmark_overlays.append(badge)
                 cleanup_clips.append(badge)
-            if edl_clip.award_badge:
-                award = _make_award_badge(
-                    edl_clip.award_badge,
-                    target_w=target_w,
-                    font_path=font_path,
-                    duration=edl_clip.duration_sec,
-                    start_time=current_time,
-                    palette=palette,
-                )
-                award_overlays.append(award)
-                cleanup_clips.append(award)
             if edl_clip.caption_text:
                 cap = _make_caption_overlay(
                     edl_clip.caption_text,
@@ -979,7 +1291,6 @@ def render_highlight_video(
             layers.append(title_clip)
             cleanup_clips.append(title_clip)
         layers.extend(landmark_overlays)
-        layers.extend(award_overlays)
         layers.extend(caption_overlays)
 
         music_credit = audio_plan.music_credit if audio_plan else ""

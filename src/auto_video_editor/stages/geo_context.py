@@ -17,6 +17,14 @@ QUOTE_SCORE_BOOST = 0.25
 _T = TypeVar("_T", bound=BaseModel)
 
 
+def sanitize_location_label(label: Optional[str]) -> Optional[str]:
+    """Normalize a place/landmark label and drop time-slot or generic travel labels."""
+    text = str(label or "").strip()
+    if not text or text.endswith("時段") or text == "旅途移動":
+        return None
+    return text
+
+
 def haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Compute great-circle distance in meters between two WGS84 coordinates."""
     r = 6371000.0
@@ -141,10 +149,11 @@ def cluster_media_by_location(
     clusters: list[GeoCluster] = []
 
     for item in items:
+        item.spot_name = sanitize_location_label(item.spot_name)
         if item.lat is None or item.lng is None:
             continue
 
-        matched_spot = match_nearest_spot(item.lat, item.lng, spots_list, radius_m=radius_m)
+        matched_spot = sanitize_location_label(match_nearest_spot(item.lat, item.lng, spots_list, radius_m=radius_m))
         if matched_spot:
             item.spot_name = matched_spot
             feat = features.get(item.media_id)
@@ -157,13 +166,14 @@ def cluster_media_by_location(
                 target_cluster = cl
                 break
 
+        cluster_name = matched_spot or item.spot_name
         if target_cluster is None:
             cid = f"stop_{len(clusters) + 1:02d}"
             target_cluster = GeoCluster(
                 cluster_id=cid,
                 center_lat=item.lat,
                 center_lng=item.lng,
-                place_name=matched_spot,
+                place_name=cluster_name,
                 media_ids=[item.media_id],
             )
             clusters.append(target_cluster)
@@ -172,12 +182,12 @@ def cluster_media_by_location(
             target_cluster.center_lat = round((target_cluster.center_lat * n + item.lat) / (n + 1), 6)
             target_cluster.center_lng = round((target_cluster.center_lng * n + item.lng) / (n + 1), 6)
             target_cluster.media_ids.append(item.media_id)
-            if not target_cluster.place_name and matched_spot:
-                target_cluster.place_name = matched_spot
+            if not target_cluster.place_name and cluster_name:
+                target_cluster.place_name = cluster_name
 
         item.cluster_id = target_cluster.cluster_id
 
-    # Enrich cluster place names from Vision landmarks or optional Nominatim query (once per cluster)
+    # Enrich cluster place names from member spot_name, Vision landmarks, or Nominatim
     item_map = {m.media_id: m for m in items}
     geo_cache: dict[str, str] = {}
     cache_dirty = False
@@ -190,13 +200,21 @@ def cluster_media_by_location(
     for cl in clusters:
         if not cl.place_name:
             for mid in cl.media_ids:
+                m = item_map.get(mid)
+                if m and m.spot_name:
+                    cl.place_name = m.spot_name
+                    break
+        if not cl.place_name:
+            for mid in cl.media_ids:
                 feat = features.get(mid)
                 if feat and feat.landmarks:
-                    cl.place_name = feat.landmarks[0]
-                    break
+                    clean_lm = sanitize_location_label(feat.landmarks[0])
+                    if clean_lm:
+                        cl.place_name = clean_lm
+                        break
         if not cl.place_name and enable_geocode:
             resolved, dirty = _reverse_geocode_nominatim(cl.center_lat, cl.center_lng, geo_cache)
-            cl.place_name = resolved
+            cl.place_name = sanitize_location_label(resolved)
             cache_dirty = cache_dirty or dirty
         if cl.place_name:
             for mid in cl.media_ids:

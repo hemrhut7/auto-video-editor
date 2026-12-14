@@ -133,6 +133,7 @@ def test_sanitize_edl_sanitizes_story_cards_anonymity_and_award_badges(tmp_path:
             height=100,
             captured_at=datetime(2026, 12, 12, 10, 0, 0),
             uploader="Alice",
+            spot_name="白良濱海灘",
             quote_text="白良濱夕陽超美！",
             quote_speaker="Alice",
             award_title="白濱海鮮王",
@@ -146,8 +147,11 @@ def test_sanitize_edl_sanitizes_story_cards_anonymity_and_award_badges(tmp_path:
         subtitle="12/12",
         music_id="none",
         target_duration_sec=8.0,
-        # Intentionally out of chronological order (m2 before m1)
-        clips=[EDLClip(media_id="m2", duration_sec=4.0), EDLClip(media_id="m1", duration_sec=4.0)],
+        # Intentionally out of chronological order (m2 before m1) + dirty time-slot landmark
+        clips=[
+            EDLClip(media_id="m2", duration_sec=4.0, landmark_label="晚餐時段"),
+            EDLClip(media_id="m1", duration_sec=4.0, landmark_label="午餐時段"),
+        ],
         story_cards=[
             StoryCard(
                 card_type="quote",
@@ -173,18 +177,20 @@ def test_sanitize_edl_sanitizes_story_cards_anonymity_and_award_badges(tmp_path:
     # Copy before first in-place sanitize
     edl2 = edl.model_copy(deep=True)
 
-    # With < 3 text-only quotes -> quote card dropped, menu card keeps photo bg, clips sorted chronologically, zero credits
+    # Quote card dropped regardless of text-only quote count; time-slot labels stripped/replaced by spot_name
     few_quotes = [QuoteEntry(id="q1", text="留言一"), QuoteEntry(id="q2", text="留言二")]
     sanitized = _sanitize_edl(edl, items, feats, [], plan, enable_captions=True, quotes=few_quotes, menus=menus)
     assert [c.media_id for c in sanitized.clips] == ["m1", "m2"]
-    assert sanitized.clips[0].award_badge == "白濱海鮮王"
+    assert sanitized.clips[0].landmark_label == "白良濱海灘"
+    assert sanitized.clips[1].landmark_label is None
+    assert sanitized.clips[0].award_badge is None
     assert sanitized.clips[0].caption_text == "白良濱夕陽超美！"
     assert sanitized.credits == []
     assert len(sanitized.story_cards) == 1
     assert sanitized.story_cards[0].card_type == "menu"
     assert sanitized.story_cards[0].background_image_path == menu_img
 
-    # With >= 3 text-only quotes -> combined multi-quote card kept with empty heading (no speaker names)
+    # Even with >= 3 text-only quotes -> quote card wall is disabled
     many_quotes = [
         QuoteEntry(id="q1", text="等兩小時半的湯咖哩到底多好吃"),
         QuoteEntry(id="q2", text="外面零下十度但冰還是要吃"),
@@ -192,15 +198,22 @@ def test_sanitize_edl_sanitizes_story_cards_anonymity_and_award_badges(tmp_path:
     ]
     sanitized2 = _sanitize_edl(edl2, items, feats, [], plan, enable_captions=True, quotes=many_quotes, menus=menus)
     quote_cards = [c for c in sanitized2.story_cards if c.card_type == "quote"]
-    assert len(quote_cards) == 1
-    assert quote_cards[0].heading == ""
-    assert len(quote_cards[0].items) == 3
+    assert len(quote_cards) == 0
 
 
-def test_renderer_renders_themed_cards_menu_bg_and_map_transition(tmp_path: Path):
-    from PIL import Image
+def test_renderer_renders_themed_cards_menu_bg_and_map_transition(tmp_path: Path, monkeypatch):
+    from PIL import Image, ImageDraw
     from auto_video_editor.models import MapTransition, StoryCard
     from auto_video_editor.stages.renderer import render_highlight_video
+
+    drawn_texts: list[str] = []
+    orig_text = ImageDraw.ImageDraw.text
+
+    def spy_text(self, xy, text, *args, **kwargs):
+        drawn_texts.append(str(text))
+        return orig_text(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy_text)
 
     img_path = tmp_path / "photo.jpg"
     menu_bg = tmp_path / "menu.jpg"
@@ -252,6 +265,7 @@ def test_renderer_renders_themed_cards_menu_bg_and_map_transition(tmp_path: Path
                 to_label="旭川",
                 distance_km=155.0,
                 duration_sec=1.8,
+                previous_segments=[[43.06, 141.35, 44.02, 144.26]],
             )
         ],
     )
@@ -269,6 +283,80 @@ def test_renderer_renders_themed_cards_menu_bg_and_map_transition(tmp_path: Path
         theme_bg_color="#F8F4EA",
         handdrawn_map_path=map_img,
         handdrawn_map_bounds={"west": 139.0, "east": 146.0, "south": 41.0, "north": 45.6},
+        map_tile_source="offline",
     )
     assert out_mp4.is_file() and out_mp4.stat().st_size > 0
-    assert dur >= 7.0
+    # Quote card skipped; renders photo (1.5s) + menu card (2.0s) + map transition (1.8s) = ~5.3s
+    assert 5.0 <= dur < 6.5
+    assert not any("雪國構圖王" in t or "任務大賞" in t for t in drawn_texts)
+
+
+def test_build_map_transitions_unlimited_cumulative_and_no_prefix(tmp_path: Path, monkeypatch):
+    from PIL import Image, ImageDraw
+    from auto_video_editor.models import MapTransition
+    from auto_video_editor.pipeline import _build_map_transitions
+    from auto_video_editor.stages import renderer as renderer_mod
+
+    pts = [
+        ("關西機場", 34.434, 135.244),
+        ("紀之川休息站", 34.260, 135.340),
+        ("白良濱", 33.685, 135.344),
+        ("白良濱商店街", 33.700, 135.370),  # ~2.9 km from 白良濱 (<= 5 km -> must NOT emit transition)
+        ("午餐時段", 33.485, 135.795),
+        ("那智瀑布", 33.675, 135.887),
+        ("白良濱", 33.685, 135.344),        # A -> B -> A return leg (> 5 km -> still emits transition)
+    ]
+    media_map = {}
+    clips = []
+    for i, (lbl, lat, lng) in enumerate(pts):
+        p = tmp_path / f"p{i}.jpg"
+        Image.new("RGB", (100, 100)).save(p)
+        mid = f"m{i}"
+        media_map[mid] = MediaItem(
+            media_id=mid, file_path=p, media_type="photo", width=100, height=100, lat=lat, lng=lng, spot_name=lbl
+        )
+        clips.append(EDLClip(media_id=mid, duration_sec=2.0, landmark_label=lbl))
+
+    edl = EditDecisionList(title="測試", music_id="none", target_duration_sec=10.0, clips=clips)
+    transitions = _build_map_transitions(edl, media_map)
+    assert len(transitions) == 5  # 6 legs total minus 1 short (~2.9 km) leg; no 3-cap and return leg kept
+    assert all(t.distance_km > 5.0 for t in transitions)
+    assert transitions[0].previous_segments == []
+    assert len(transitions[1].previous_segments) == 1
+    assert len(transitions[4].previous_segments) == 4
+    assert transitions[2].to_label == ""  # "午餐時段" stripped
+
+    drawn_texts: list[str] = []
+    orig_text = ImageDraw.ImageDraw.text
+
+    def spy_text(self, xy, text, *args, **kwargs):
+        drawn_texts.append(str(text))
+        return orig_text(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy_text)
+
+    clip = renderer_mod._make_map_transition_clip(
+        MapTransition(
+            after_clip_index=1,
+            from_lat=33.685,
+            from_lng=135.344,
+            to_lat=33.485,
+            to_lng=135.795,
+            from_label="午餐時段",
+            to_label="旅途移動",
+            distance_km=47.0,
+            duration_sec=1.5,
+            previous_segments=[[34.434, 135.244, 33.685, 135.344]],
+        ),
+        target_w=360,
+        target_h=640,
+        map_tile_source="offline",
+    )
+    frame_start = clip.get_frame(0.1)
+    frame_end = clip.get_frame(1.4)
+    assert frame_start.shape == (640, 360, 3)
+    assert frame_end.shape == (640, 360, 3)
+    assert not (frame_start == frame_end).all()
+    assert drawn_texts and drawn_texts[-1] == "47 km"
+    assert not any("旅途移動" in t or "時段" in t for t in drawn_texts)
+    clip.close()

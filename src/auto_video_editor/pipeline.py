@@ -19,6 +19,7 @@ from .stages.geo_context import (
     cluster_media_by_location,
     load_quotes_file,
     load_spots_file,
+    sanitize_location_label,
 )
 from .stages.loader import LocalFolderSource, MediaSource
 from .stages.renderer import render_highlight_video
@@ -76,24 +77,26 @@ def _in_bounds(lat: Optional[float], lng: Optional[float], bounds: dict[str, flo
 def _build_map_transitions(
     edl,
     media_map: dict,
-    bounds: Optional[dict[str, float]],
+    bounds: Optional[dict[str, float]] = None,
     *,
     min_distance_km: float = 5.0,
-    max_transitions: int = 3,
-    duration_sec: float = 1.8,
+    max_transitions: Optional[int] = None,
+    duration_sec: float = 2.2,
 ) -> list[MapTransition]:
-    if not bounds or len(edl.clips) < 2:
+    if len(edl.clips) < 2:
         return []
     candidates: list[MapTransition] = []
     for idx in range(len(edl.clips) - 1):
         c1, c2 = edl.clips[idx], edl.clips[idx + 1]
         m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
-        if not m1 or not m2:
+        if not m1 or not m2 or m1.lat is None or m1.lng is None or m2.lat is None or m2.lng is None:
             continue
-        if not (_in_bounds(m1.lat, m1.lng, bounds) and _in_bounds(m2.lat, m2.lng, bounds)):
+        if bounds is not None and not (_in_bounds(m1.lat, m1.lng, bounds) and _in_bounds(m2.lat, m2.lng, bounds)):
             continue
         dist = _haversine_km(m1.lat, m1.lng, m2.lat, m2.lng)
-        if dist >= min_distance_km:
+        if dist > min_distance_km:
+            from_lbl = sanitize_location_label(c1.landmark_label or m1.spot_name) or ""
+            to_lbl = sanitize_location_label(c2.landmark_label or m2.spot_name) or ""
             candidates.append(
                 MapTransition(
                     after_clip_index=idx + 1,
@@ -101,16 +104,20 @@ def _build_map_transitions(
                     from_lng=float(m1.lng),
                     to_lat=float(m2.lat),
                     to_lng=float(m2.lng),
-                    from_label=str(c1.landmark_label or m1.spot_name or "").strip(),
-                    to_label=str(c2.landmark_label or m2.spot_name or "").strip(),
+                    from_label=from_lbl,
+                    to_label=to_lbl,
                     distance_km=round(dist, 1),
                     duration_sec=duration_sec,
                 )
             )
-    if len(candidates) > max_transitions:
+    if max_transitions is not None and max_transitions > 0 and len(candidates) > max_transitions:
         candidates.sort(key=lambda t: t.distance_km, reverse=True)
         candidates = candidates[:max_transitions]
     candidates.sort(key=lambda t: t.after_clip_index)
+    prior: list[list[float]] = []
+    for t in candidates:
+        t.previous_segments = [list(seg) for seg in prior]
+        prior.append([t.from_lat, t.from_lng, t.to_lat, t.to_lng])
     return candidates
 
 
@@ -260,28 +267,26 @@ def run_pipeline(
             past_titles=config.past_titles,
         )
 
-        # Populate handdrawn map transitions (>= 5 km between consecutive in-bounds stops, max 3)
+        # Populate map transitions (>= 5 km between consecutive stops, unlimited count, cumulative route tracking)
         media_map = {m.media_id: m for m in candidates}
-        if config.handdrawn_map_path and config.handdrawn_map_path.is_file() and config.handdrawn_map_bounds:
-            edl.map_transitions = _build_map_transitions(
-                edl, media_map, config.handdrawn_map_bounds, min_distance_km=5.0, max_transitions=3, duration_sec=1.8
-            )
-            if edl.map_transitions:
-                # Re-budget clip durations so clips + story_cards + map_transitions fit target_duration_sec
-                cards_total = sum(float(c.duration_sec or 0.0) for c in (edl.story_cards or []))
-                maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
-                clips_budget = max(len(edl.clips) * 1.0, edl.target_duration_sec - cards_total - maps_total)
-                cur_total = sum(c.duration_sec for c in edl.clips)
-                if cur_total > 0:
-                    scale = clips_budget / cur_total
-                    for c in edl.clips:
-                        c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
-                        if c.media_type == "video":
-                            item = media_map[c.media_id]
-                            if item.duration_sec > 0:
-                                c.end_sec = round(min(item.duration_sec, c.start_sec + c.duration_sec), 3)
-        else:
-            edl.map_transitions = []
+        map_bounds = config.handdrawn_map_bounds if config.map_tile_source == "handdrawn" else None
+        edl.map_transitions = _build_map_transitions(
+            edl, media_map, map_bounds, min_distance_km=5.0, max_transitions=None, duration_sec=2.2
+        )
+        if edl.map_transitions:
+            # Re-budget clip durations so clips + story_cards + map_transitions fit target_duration_sec
+            cards_total = sum(float(c.duration_sec or 0.0) for c in (edl.story_cards or []))
+            maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
+            clips_budget = max(len(edl.clips) * 1.0, edl.target_duration_sec - cards_total - maps_total)
+            cur_total = sum(c.duration_sec for c in edl.clips)
+            if cur_total > 0:
+                scale = clips_budget / cur_total
+                for c in edl.clips:
+                    c.duration_sec = round(max(1.0, c.duration_sec * scale), 3)
+                    if c.media_type == "video":
+                        item = media_map[c.media_id]
+                        if item.duration_sec > 0:
+                            c.end_sec = round(min(item.duration_sec, c.start_sec + c.duration_sec), 3)
 
         # Stage 4: Audio climax & beat snapping
         audio_plan: Optional[AudioPlan] = None
@@ -312,6 +317,8 @@ def run_pipeline(
             theme_bg_color=config.theme_bg_color,
             handdrawn_map_path=config.handdrawn_map_path,
             handdrawn_map_bounds=config.handdrawn_map_bounds,
+            map_tile_source=config.map_tile_source,
+            map_tile_cache_dir=config.workspace_tmp_dir / "map_tiles",
         )
 
         edl_path.write_text(edl.model_dump_json(indent=2), encoding="utf-8")
@@ -319,6 +326,11 @@ def run_pipeline(
         featured_landmarks = sorted(
             {c.landmark_label for c in edl.clips if c.landmark_label}
         )
+        selected_storage_paths = [
+            media_map[c.media_id].storage_path
+            for c in edl.clips
+            if c.media_id in media_map and media_map[c.media_id].storage_path
+        ]
         report = PipelineReport(
             status="rendered",
             output_video_path=video_path.resolve(),
@@ -345,6 +357,7 @@ def run_pipeline(
             subtitle=edl.subtitle or config.subtitle,
             updated_story_summary=edl.updated_story_summary,
             story_cards_count=len(edl.story_cards),
+            selected_storage_paths=selected_storage_paths,
         )
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         return report

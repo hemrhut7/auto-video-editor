@@ -65,7 +65,8 @@ def main() -> int:
     )
     force_reinclude = os.environ.get("FORCE_REINCLUDE", "").strip().lower() in ("1", "true", "yes")
     use_incremental = (not target_dates_env.strip()) and (not force_reinclude)
-    highlight_state = load_highlight_state(db, trip_id)
+    exclude_consumed = not force_reinclude
+    highlight_state = load_highlight_state(db, trip_id, exclude_date_key=target_date)
 
     source = FirebaseMediaSource(
         trip_id=trip_id,
@@ -78,6 +79,7 @@ def main() -> int:
         consumed_storage_paths=set(highlight_state["consumedStoragePaths"]),
         consumed_quote_ids=set(highlight_state["consumedQuoteIds"]),
         consumed_menu_ids=set(highlight_state["consumedMenuIds"]),
+        exclude_consumed=exclude_consumed,
     )
 
     date_label = (
@@ -124,6 +126,7 @@ def main() -> int:
             theme_bg_color=visual_cfg["theme_bg_color"],
             handdrawn_map_path=visual_cfg["handdrawn_map_path"],
             handdrawn_map_bounds=visual_cfg["handdrawn_map_bounds"],
+            enable_geocode=True,
             workspace_tmp_dir=tmp_path / "work",
         )
 

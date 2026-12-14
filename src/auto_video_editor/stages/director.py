@@ -22,6 +22,7 @@ from ..models import (
     StoryCard,
     VisionFeatures,
 )
+from .geo_context import sanitize_location_label
 
 _ANON_CREDIT_NAMES = {"無名", "匿名", "anonymous", "anon"}
 _IMAGE_MIME_BY_EXT = {
@@ -117,15 +118,13 @@ def _sanitize_edl(
             clip.end_sec = 0.0
             clip.duration_sec = round(max(1.0, min(clip.duration_sec, 6.0)), 3)
 
+        clip.landmark_label = sanitize_location_label(clip.landmark_label)
         if not clip.landmark_label:
             feat = features_map.get(item.media_id)
-            if feat and feat.landmarks:
-                clip.landmark_label = feat.landmarks[0]
-            elif item.spot_name:
-                clip.landmark_label = item.spot_name
+            feat_lm = sanitize_location_label(feat.landmarks[0]) if feat and feat.landmarks else None
+            clip.landmark_label = feat_lm or sanitize_location_label(item.spot_name)
 
-        if not clip.award_badge and item.award_title:
-            clip.award_badge = item.award_title
+        clip.award_badge = None
 
         if not enable_captions:
             clip.caption_text = None
@@ -185,12 +184,7 @@ def _sanitize_edl(
             c.narrative_role = "build"
 
     # Sanitize standalone story_cards:
-    # - quote cards: ONLY allowed when >= 3 text-only quotes exist; combine into items, NO speaker names, NO heading
-    # - menu cards: attach menu photo background_image_path when available, NO speaker names
-    text_only_quotes = [
-        q for q in (quotes or [])
-        if q.text and q.text.strip() and not q.media_files and not q.media
-    ]
+    # - quote card wall removed; only menu cards with photo backgrounds are supported
     menu_by_id = {m.id: m for m in (menus or []) if m.id}
     first_menu_with_img = next((m for m in (menus or []) if m.image_path), None)
 
@@ -199,33 +193,17 @@ def _sanitize_edl(
         max_idx = len(sanitized_clips)
         for card in edl.story_cards[:3]:
             if card.card_type == "quote":
-                if len(text_only_quotes) < 3:
-                    continue
-                cleaned_items = [
-                    " ".join(str(x).split()).strip()[:80]
-                    for x in (card.items or [])
-                    if str(x).strip()
-                ]
-                if len(cleaned_items) < 3:
-                    cleaned_items = [
-                        " ".join(q.text.split()).strip()[:80]
-                        for q in text_only_quotes[:4]
-                    ]
-                card.heading = ""
-                card.items = cleaned_items[:5]
-                card.body = "\n".join(card.items)
-                card.subtext = None
-            else:
-                body = " ".join(str(card.body or "").split()).strip()
-                if not body:
-                    continue
-                card.heading = " ".join(str(card.heading or "").split()).strip()[:28]
-                card.body = body[:120]
-                subtext = " ".join(str(card.subtext or "").split()).strip() or None
-                card.subtext = subtext[:40] if subtext else None
-                matched_menu = menu_by_id.get(card.source_id or "") or first_menu_with_img
-                if matched_menu and matched_menu.image_path and not card.background_image_path:
-                    card.background_image_path = matched_menu.image_path
+                continue
+            body = " ".join(str(card.body or "").split()).strip()
+            if not body:
+                continue
+            card.heading = " ".join(str(card.heading or "").split()).strip()[:28]
+            card.body = body[:120]
+            subtext = " ".join(str(card.subtext or "").split()).strip() or None
+            card.subtext = subtext[:40] if subtext else None
+            matched_menu = menu_by_id.get(card.source_id or "") or first_menu_with_img
+            if matched_menu and matched_menu.image_path and not card.background_image_path:
+                card.background_image_path = matched_menu.image_path
 
             card.after_clip_index = max(0, min(int(card.after_clip_index), max_idx))
             card.duration_sec = round(max(2.0, min(float(card.duration_sec or 2.6), 3.5)), 2)
@@ -378,7 +356,8 @@ class LocalHeuristicDirector(Director):
                 role = "build"
 
             feat = features.get(item.media_id)
-            landmark = (feat.landmarks[0] if feat and feat.landmarks else None) or item.spot_name
+            feat_lm = sanitize_location_label(feat.landmarks[0]) if feat and feat.landmarks else None
+            landmark = feat_lm or sanitize_location_label(item.spot_name)
             start_sec = 0.0
             end_sec = 0.0
             if item.media_type == "video":
@@ -396,29 +375,13 @@ class LocalHeuristicDirector(Director):
                     motion=self._MOTIONS[idx % len(self._MOTIONS)],
                     landmark_label=landmark,
                     caption_text=None,
-                    award_badge=item.award_title,
+                    award_badge=None,
                     narrative_role=role,
                 )
             )
 
         story_cards: list[StoryCard] = []
         if enable_captions:
-            text_only_quotes = [
-                q for q in (quotes or [])
-                if q.text and q.text.strip() and not q.media_files and not q.media
-            ]
-            if len(text_only_quotes) >= 3:
-                items_list = [q.text.strip() for q in text_only_quotes[:4]]
-                story_cards.append(
-                    StoryCard(
-                        card_type="quote",
-                        after_clip_index=max(1, n // 3),
-                        heading="",
-                        body="\n".join(items_list),
-                        items=items_list,
-                        duration_sec=2.6,
-                    )
-                )
             valid_menus = [m for m in (menus or []) if m.mustTry or m.summary]
             if valid_menus:
                 m0 = valid_menus[0]
@@ -588,7 +551,7 @@ class GeminiDirector(Director):
             "\n8. 留言板內容、AI 菜單精華與去稱呼規則（重要）："
             "\n   - 全片嚴禁出現任何發言者或團員名字（包含 caption_text、story_cards 與 credits，credits 一律回傳 []）。"
             "\n   - 若入選照片本身帶有 quote_text，系統會自動補上該留言內容；你也可在 caption_text 保留精煉原句（不可寫出名字，不限 18 字）；其餘無留言照片保持 caption_text=null。"
-            "\n   - 純文字留言（board_quotes，無附照片）：只有在 board_quotes 數量 ≥ 3 則時，才可生成 1 張 card_type='quote' 記憶轉場卡，把 3～4 則最有趣的純文字留言放進 items 陣列（heading 留空字串 \"\"，不可寫名字）；若不足 3 則請勿生成 quote 卡片。"
+            "\n   - 禁止生成任何 card_type='quote' 留言板卡片牆；story_cards 僅允許生成 card_type='menu' 美食卡。"
             "\n   - AI 菜單翻譯（ai_menus）：若有精彩的餐廳翻譯，可生成 1～2 張 card_type='menu' 美食卡（heading 填餐廳類型、body 填必點菜色、source_id 填該菜單 id，背景會自動套用菜單實拍照片）。"
             if enable_captions
             else "\n8. 定位與留言輔助：請參考 location_clusters、board_quotes 與 ai_menus 進行選片與排序，但所有片段的 caption_text 設為 null，story_cards 設為 []，credits 設為 []。"
@@ -609,7 +572,7 @@ class GeminiDirector(Director):
 任務要求：
 1. 目標總長度：{duration_plan.target_duration_sec} 秒（請讓所有 clips 的 duration_sec 總和盡量等於 {duration_plan.target_duration_sec} 秒）。
 2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），請嚴格依照素材的拍攝時間（captured_at）先後順序排列，呈現真實旅途回憶動線。
-3. 多樣性原則：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，避免連續出現相同場景。若素材有 award_title，請保留於該片段的 award_badge。
+3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，避免連續出現相同場景；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 必須填寫真實景點或地名（可參考 spot_name、landmarks 或 location_clusters.place_name），嚴禁填入「早餐時段」「午餐時段」「晚餐時段」等時段名稱。
 4. 短片處理：若選中 type="video" 的素材，請設定合理的 start_sec 與 end_sec（區間長度需 >= 1.0 秒且不超過該影片的 duration_sec）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
 6. 故事化中文字卡標題（重要）：請依本集真實景點、美食與氛圍，創作有故事感與回憶溫度的繁體中文主標題 title（≤ 18 字）與副標題 subtitle（≤ 24 字，可含日期與路線），取代生硬的英文或預設參考「{title} / {subtitle}」，並避開前幾集用過的標題。{scenic_instruction}{story_card_instruction}
