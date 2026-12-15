@@ -4,11 +4,12 @@ import json
 import os
 import sys
 import tempfile
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from .config import PipelineConfig
 from .pipeline import run_pipeline
+from .stages.director import format_date_range_label
 from .stages.firebase_source import (
     FirebaseMediaSource,
     load_highlight_state,
@@ -82,12 +83,14 @@ def main() -> int:
         exclude_consumed=exclude_consumed,
     )
 
-    date_label = (
-        f"{covered_dates[0]} ~ {covered_dates[-1]}"
-        if len(covered_dates) > 1
-        else target_date
-    )
-    title = os.environ.get("HIGHLIGHT_TITLE", "").strip() or f"旅途精華 — {date_label}"
+    parsed_dates: list[date] = []
+    for ds in covered_dates:
+        try:
+            parsed_dates.append(date.fromisoformat(str(ds).strip()))
+        except ValueError:
+            continue
+    date_label = format_date_range_label(parsed_dates) or target_date
+    title = os.environ.get("HIGHLIGHT_TITLE", "").strip() or date_label
     subtitle = os.environ.get("HIGHLIGHT_SUBTITLE", "").strip() or date_label
 
     scenic_raw = os.environ.get("SCENIC_RATIO", "").strip()

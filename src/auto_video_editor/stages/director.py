@@ -4,6 +4,7 @@ import json
 import re
 import time
 from abc import ABC, abstractmethod
+from datetime import date
 from itertools import zip_longest
 from pathlib import Path
 from typing import Optional
@@ -89,6 +90,72 @@ def _format_concise_caption(item: MediaItem, max_len: int = 18) -> Optional[str]
     return f"「{text}」"
 
 
+def format_date_range_label(dates: list[date]) -> str:
+    """Format sorted/unique dates as YYYY/MM/DD (single) or YYYY/MM/DD - [YYYY/]MM/DD."""
+    unique = sorted(set(dates))
+    if not unique:
+        return ""
+    start, end = unique[0], unique[-1]
+    if start == end:
+        return start.strftime("%Y/%m/%d")
+    if start.year == end.year:
+        return f"{start.strftime('%Y/%m/%d')} - {end.strftime('%m/%d')}"
+    return f"{start.strftime('%Y/%m/%d')} - {end.strftime('%Y/%m/%d')}"
+
+
+def format_highlight_title(
+    clips: list[EDLClip],
+    media_map: dict[str, MediaItem],
+    fallback_title: str = "",
+) -> str:
+    """Build deterministic place/landmark title from chronologically ordered clips."""
+    places: list[str] = []
+    for clip in clips:
+        item = media_map.get(clip.media_id)
+        lbl = sanitize_location_label(clip.landmark_label) or (
+            sanitize_location_label(item.spot_name) if item else None
+        )
+        if lbl and lbl not in places:
+            places.append(lbl)
+    if not places:
+        return str(fallback_title or "").strip()
+    if len(places) > 3:
+        picked = [places[0], places[len(places) // 2], places[-1]]
+    else:
+        picked = places
+    joined = " · ".join(picked)
+    if len(picked) == 3 and len(joined) > 20:
+        joined = f"{picked[0]} · {picked[-1]}"
+    return joined
+
+
+def format_highlight_date_subtitle(
+    clips: list[EDLClip],
+    media_map: dict[str, MediaItem],
+    fallback_subtitle: str = "",
+) -> str:
+    """Build deterministic date/range subtitle from clip timestamps or fallback date strings."""
+    dates: list[date] = []
+    for clip in clips:
+        item = media_map.get(clip.media_id)
+        if item and item.captured_at is not None:
+            dates.append(item.captured_at.date())
+    if dates:
+        return format_date_range_label(dates)
+
+    raw_fb = str(fallback_subtitle or "").strip()
+    if raw_fb:
+        parsed_dates: list[date] = []
+        for match in re.findall(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", raw_fb):
+            try:
+                parsed_dates.append(date(int(match[0]), int(match[1]), int(match[2])))
+            except ValueError:
+                continue
+        if parsed_dates:
+            return format_date_range_label(parsed_dates)
+    return raw_fb
+
+
 def rescale_clips_protecting_videos(
     clips: list[EDLClip],
     media_map: dict[str, MediaItem],
@@ -137,6 +204,7 @@ def _sanitize_edl(
     enable_captions: bool = True,
     quotes: Optional[list[QuoteEntry]] = None,
     menus: Optional[list[MenuHighlightEntry]] = None,
+    fallback_subtitle: str = "",
 ) -> EditDecisionList:
     """Validate and normalize EDL clips against actual media items and target duration."""
     valid_music_ids = {m.music_id for m in music_library}
@@ -251,6 +319,12 @@ def _sanitize_edl(
 
     # Standalone story cards (quote wall and menu cards) are disabled.
     edl.story_cards = []
+    edl.title = format_highlight_title(sanitized_clips, media_map, fallback_title=edl.title)
+    edl.subtitle = format_highlight_date_subtitle(
+        sanitized_clips,
+        media_map,
+        fallback_subtitle=fallback_subtitle or edl.subtitle,
+    )
     edl.updated_story_summary = str(edl.updated_story_summary or "").strip()[:800]
 
     # Rescale photo durations first so videos keep their curated 3-6s (or <3s full) lengths
@@ -456,6 +530,7 @@ class LocalHeuristicDirector(Director):
             enable_captions=enable_captions,
             quotes=quotes,
             menus=menus,
+            fallback_subtitle=subtitle,
         )
 
 
@@ -636,7 +711,7 @@ class GeminiDirector(Director):
 3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，避免連續出現相同場景；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 必須填寫真實景點或地名（可參考 spot_name、landmarks 或 location_clusters.place_name），嚴禁填入「早餐時段」「午餐時段」「晚餐時段」等時段名稱。
 4. 短片處理：若選中 type="video" 的素材，請優先採用 recommended_start_sec ～ recommended_end_sec（長度維持 3.0～6.0 秒；若該影片原長短於 3.0 秒，則設定 start_sec=0.0 至原片完整結尾，不強制延長或循環）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
-6. 故事化中文字卡標題（重要）：請依本集真實景點、美食與氛圍，創作有故事感與回憶溫度的繁體中文主標題 title（≤ 18 字）與副標題 subtitle（≤ 24 字，可含日期與路線），取代生硬的英文或預設參考「{title} / {subtitle}」，並避開前幾集用過的標題。{scenic_instruction}{story_card_instruction}
+6. 地點主標題與日期副標題：主標題 title 請只填寫本集代表地名或景點名稱（例如「網走 · 旭川 · 札幌」，嚴禁加入詩意形容詞或故事副標，≤ 18 字）；副標題 subtitle 請只填寫日期（例如「2026/12/12」或「2026/12/07 - 12/12」，參考 {subtitle}）。{scenic_instruction}{story_card_instruction}
 9. 旅程記憶壓縮（updated_story_summary）：請結合【前情提要】與本集新發生的亮點（關鍵景點、吃過的餐廳美食、搞笑事件或任務冠軍），輸出更新後的「按日／按集條列式」繁體中文旅程記憶摘要（400～600 字以內，每集約 1～2 句精煉重點，供下一集延續敘事）。{memory_section}
 
 景點空間分群摘要 (JSON)：
@@ -721,4 +796,5 @@ class GeminiDirector(Director):
             enable_captions=enable_captions,
             quotes=quotes,
             menus=menus,
+            fallback_subtitle=subtitle,
         )
