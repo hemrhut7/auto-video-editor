@@ -17,10 +17,41 @@ QUOTE_SCORE_BOOST = 0.25
 _T = TypeVar("_T", bound=BaseModel)
 
 
+_GENERIC_CATEGORY_TERMS = (
+    "專賣店",
+    "咖啡廳",
+    "咖啡店",
+    "烘焙甜點",
+    "甜點店",
+    "拉麵店",
+    "居酒屋",
+    "餐廳",
+    "料理店",
+    "燒肉店",
+    "壽司店",
+    "飲料店",
+    "小吃店",
+    "飯店餐廳",
+    "美食",
+)
+
+
+def is_generic_shop_or_category_label(label: Optional[str]) -> bool:
+    """Return True if label looks like a generic food/shop category rather than an area or landmark."""
+    text = str(label or "").strip()
+    if not text:
+        return True
+    if any(term in text for term in _GENERIC_CATEGORY_TERMS):
+        return True
+    return False
+
+
 def sanitize_location_label(label: Optional[str]) -> Optional[str]:
-    """Normalize a place/landmark label and drop time-slot or generic travel labels."""
+    """Normalize a place/landmark label and drop time-slot, generic travel, or shop-category labels."""
     text = str(label or "").strip()
     if not text or text.endswith("時段") or text == "旅途移動":
+        return None
+    if is_generic_shop_or_category_label(text):
         return None
     return text
 
@@ -93,36 +124,37 @@ def _reverse_geocode_nominatim(
     lng: float,
     cache: dict[str, str],
 ) -> tuple[Optional[str], bool]:
-    """Low-frequency cluster-centroid reverse geocode via OSM Nominatim with in-memory cache."""
-    cache_key = f"{lat:.3f},{lng:.3f}"
+    """Low-frequency area-level reverse geocode via OSM Nominatim (city/district only, never single shops)."""
+    cache_key = f"area:{lat:.2f},{lng:.2f}"
     if cache_key in cache:
         return (cache[cache_key] or None), False
 
     query = urllib.parse.urlencode(
-        {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lng:.6f}", "zoom": "16", "accept-language": "zh-TW,en"}
+        {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lng:.6f}", "zoom": "12", "accept-language": "zh-TW,zh,en"}
     )
     url = f"https://nominatim.openstreetmap.org/reverse?{query}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "auto-video-editor/0.2 (travel highlight research)"},
+        headers={"User-Agent": "auto-video-editor/0.3 (travel highlight area resolver)"},
     )
     name: Optional[str] = None
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         addr = payload.get("address", {}) if isinstance(payload, dict) else {}
+        # Strictly area/city level — never use payload["name"] / amenity / shop
         raw_name = (
-            payload.get("name")
-            or addr.get("tourism")
-            or addr.get("attraction")
-            or addr.get("park")
-            or addr.get("suburb")
-            or addr.get("city")
+            addr.get("city")
             or addr.get("town")
+            or addr.get("village")
+            or addr.get("municipality")
+            or addr.get("suburb")
+            or addr.get("city_district")
             or addr.get("county")
+            or addr.get("state")
         )
         if raw_name:
-            name = str(raw_name)
+            name = str(raw_name).strip()
     except Exception:
         pass
     finally:
@@ -139,41 +171,49 @@ def cluster_media_by_location(
     radius_m: float = 400.0,
     enable_geocode: bool = False,
     cache_path: Optional[Path] = None,
+    area_radius_m: float = 2500.0,
 ) -> list[GeoCluster]:
     """
-    Group media with GPS coordinates into spatial-temporal stops and resolve
-    human-readable spot names via (1) spots.json, (2) Vision landmarks,
-    and (3) optional cluster-centroid reverse geocoding.
+    Group media with GPS coordinates into broad area chapters (default 2.5 km) and resolve
+    safe area or major itinerary spot names ONLY via:
+      (1) tight spots.json match (<= min(radius_m, 250m)) for major trip landmarks
+      (2) area-level reverse geocoding (city/district, never individual shop POIs)
+    Never broadcasts unverified shop names or Vision landmarks across a cluster.
     """
     spots_list = spots or []
+    spot_match_radius = min(float(radius_m), 250.0) if radius_m > 0 else 250.0
+    cluster_radius = max(float(area_radius_m), float(radius_m))
     clusters: list[GeoCluster] = []
+    matched_spot_by_item: dict[str, str] = {}
 
     for item in items:
         item.spot_name = sanitize_location_label(item.spot_name)
         if item.lat is None or item.lng is None:
             continue
 
-        matched_spot = sanitize_location_label(match_nearest_spot(item.lat, item.lng, spots_list, radius_m=radius_m))
+        matched_spot = sanitize_location_label(
+            match_nearest_spot(item.lat, item.lng, spots_list, radius_m=spot_match_radius)
+        )
         if matched_spot:
             item.spot_name = matched_spot
+            matched_spot_by_item[item.media_id] = matched_spot
             feat = features.get(item.media_id)
             if feat and matched_spot not in feat.landmarks:
                 feat.landmarks.insert(0, matched_spot)
 
         target_cluster: Optional[GeoCluster] = None
         for cl in clusters:
-            if haversine_meters(item.lat, item.lng, cl.center_lat, cl.center_lng) <= radius_m:
+            if haversine_meters(item.lat, item.lng, cl.center_lat, cl.center_lng) <= cluster_radius:
                 target_cluster = cl
                 break
 
-        cluster_name = matched_spot or item.spot_name
         if target_cluster is None:
             cid = f"stop_{len(clusters) + 1:02d}"
             target_cluster = GeoCluster(
                 cluster_id=cid,
                 center_lat=item.lat,
                 center_lng=item.lng,
-                place_name=cluster_name,
+                place_name=matched_spot,
                 media_ids=[item.media_id],
             )
             clusters.append(target_cluster)
@@ -182,12 +222,10 @@ def cluster_media_by_location(
             target_cluster.center_lat = round((target_cluster.center_lat * n + item.lat) / (n + 1), 6)
             target_cluster.center_lng = round((target_cluster.center_lng * n + item.lng) / (n + 1), 6)
             target_cluster.media_ids.append(item.media_id)
-            if not target_cluster.place_name and cluster_name:
-                target_cluster.place_name = cluster_name
 
         item.cluster_id = target_cluster.cluster_id
 
-    # Enrich cluster place names from member spot_name, Vision landmarks, or Nominatim
+    # Resolve each area cluster's place_name via (1) majority spots.json match, (2) area-level Nominatim, (3) clean pre-set area name
     item_map = {m.media_id: m for m in items}
     geo_cache: dict[str, str] = {}
     cache_dirty = False
@@ -198,35 +236,64 @@ def cluster_media_by_location(
             geo_cache = {}
 
     for cl in clusters:
+        # 1. Most frequent verified spots.json match in this area cluster
+        spot_counts: dict[str, int] = {}
+        for mid in cl.media_ids:
+            ms = matched_spot_by_item.get(mid)
+            if ms:
+                spot_counts[ms] = spot_counts.get(ms, 0) + 1
+        if spot_counts:
+            cl.place_name = max(spot_counts.items(), key=lambda kv: kv[1])[0]
+
+        # 2. Area-level Nominatim reverse geocode (city/town/suburb only)
+        if not cl.place_name and enable_geocode:
+            resolved, dirty = _reverse_geocode_nominatim(cl.center_lat, cl.center_lng, geo_cache)
+            cl.place_name = sanitize_location_label(resolved)
+            cache_dirty = cache_dirty or dirty
+
+        # 3. Fallback to sanitized explicit spot_name on member items (never Vision shop landmarks)
         if not cl.place_name:
             for mid in cl.media_ids:
                 m = item_map.get(mid)
                 if m and m.spot_name:
                     cl.place_name = m.spot_name
                     break
-        if not cl.place_name:
+
+    # Merge distinct clusters that resolved to the exact same area/city name so same-area photos stay unified
+    merged_clusters: list[GeoCluster] = []
+    by_place_name: dict[str, GeoCluster] = {}
+    for cl in clusters:
+        key = cl.place_name.strip() if cl.place_name else ""
+        if key and key in by_place_name:
+            host = by_place_name[key]
+            n_host = len(host.media_ids)
+            n_new = len(cl.media_ids)
+            if n_host + n_new > 0:
+                host.center_lat = round((host.center_lat * n_host + cl.center_lat * n_new) / (n_host + n_new), 6)
+                host.center_lng = round((host.center_lng * n_host + cl.center_lng * n_new) / (n_host + n_new), 6)
+            host.media_ids.extend(cl.media_ids)
             for mid in cl.media_ids:
-                feat = features.get(mid)
-                if feat and feat.landmarks:
-                    clean_lm = sanitize_location_label(feat.landmarks[0])
-                    if clean_lm:
-                        cl.place_name = clean_lm
-                        break
-        if not cl.place_name and enable_geocode:
-            resolved, dirty = _reverse_geocode_nominatim(cl.center_lat, cl.center_lng, geo_cache)
-            cl.place_name = sanitize_location_label(resolved)
-            cache_dirty = cache_dirty or dirty
+                m = item_map.get(mid)
+                if m:
+                    m.cluster_id = host.cluster_id
+        else:
+            if key:
+                by_place_name[key] = cl
+            merged_clusters.append(cl)
+
+    # Propagate safe area/major-spot label only to items without an explicit verified spot match
+    for cl in merged_clusters:
         if cl.place_name:
             for mid in cl.media_ids:
                 m = item_map.get(mid)
-                if m and not m.spot_name:
+                if m and mid not in matched_spot_by_item:
                     m.spot_name = cl.place_name
 
     if cache_dirty and cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(geo_cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    return clusters
+    return merged_clusters
 
 
 def _quote_timestamp_sec(quote: QuoteEntry) -> Optional[float]:

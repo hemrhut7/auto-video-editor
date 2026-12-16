@@ -291,7 +291,7 @@ def test_renderer_renders_themed_cards_menu_bg_and_map_transition(tmp_path: Path
     )
 
 
-def test_build_map_transitions_unlimited_cumulative_and_no_prefix(tmp_path: Path, monkeypatch):
+def test_build_map_transitions_cross_area_threshold_no_ping_pong_and_ratio_cap(tmp_path: Path, monkeypatch):
     from PIL import Image, ImageDraw
     from auto_video_editor.models import MapTransition
     from auto_video_editor.pipeline import _build_map_transitions
@@ -301,10 +301,10 @@ def test_build_map_transitions_unlimited_cumulative_and_no_prefix(tmp_path: Path
         ("關西機場", 34.434, 135.244),
         ("紀之川休息站", 34.260, 135.340),
         ("白良濱", 33.685, 135.344),
-        ("白良濱商店街", 33.700, 135.370),  # ~2.9 km from 白良濱 (<= 5 km -> must NOT emit transition)
+        ("白良濱商店街", 33.700, 135.370),  # ~2.9 km from 白良濱 (< 10 km -> must NOT emit transition)
         ("午餐時段", 33.485, 135.795),
         ("那智瀑布", 33.675, 135.887),
-        ("白良濱", 33.685, 135.344),        # A -> B -> A return leg (> 5 km -> still emits transition)
+        ("白良濱", 33.685, 135.344),        # A -> B -> A revisit ping-pong -> must NOT emit transition
     ]
     media_map = {}
     clips = []
@@ -317,14 +317,27 @@ def test_build_map_transitions_unlimited_cumulative_and_no_prefix(tmp_path: Path
         )
         clips.append(EDLClip(media_id=mid, duration_sec=2.0, landmark_label=lbl))
 
-    edl = EditDecisionList(title="測試", music_id="none", target_duration_sec=10.0, clips=clips)
+    edl = EditDecisionList(title="測試", music_id="none", target_duration_sec=100.0, clips=clips)
+    # Uncapped by duration ratio -> 4 distinct forward legs >= 10 km (short leg & revisit return leg excluded)
     transitions = _build_map_transitions(edl, media_map)
-    assert len(transitions) == 5  # 6 legs total minus 1 short (~2.9 km) leg; no 3-cap and return leg kept
-    assert all(t.distance_km > 5.0 for t in transitions)
+    assert len(transitions) == 4
+    assert all(t.distance_km >= 10.0 for t in transitions)
     assert transitions[0].previous_segments == []
     assert len(transitions[1].previous_segments) == 1
-    assert len(transitions[4].previous_segments) == 4
+    assert len(transitions[3].previous_segments) == 3
     assert transitions[2].to_label == ""  # "午餐時段" stripped
+
+    # Ratio cap: 40s video * 15% = 6.0s -> with 2.2s per transition, at most 2 transitions (keeps longest distances)
+    capped = _build_map_transitions(
+        edl,
+        media_map,
+        min_distance_km=10.0,
+        duration_sec=2.2,
+        target_duration_sec=40.0,
+        max_transition_ratio=0.15,
+    )
+    assert len(capped) == 2
+    assert sum(t.duration_sec for t in capped) <= 40.0 * 0.15
 
     drawn_texts: list[str] = []
     orig_text = ImageDraw.ImageDraw.text

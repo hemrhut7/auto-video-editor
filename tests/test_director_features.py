@@ -98,7 +98,7 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
     img = tmp_path / "p.jpg"
     img.write_bytes(b"\xff\xd8\xff\xe0test")
 
-    # 1. Single day + multiple distinct places -> "地點1 · 地點2 · 地點3", subtitle "YYYY/MM/DD"
+    # 1. Valid thematic AI title is preserved; date subtitle is normalized to "YYYY/MM/DD"
     items_1 = {
         "m1": MediaItem(media_id="m1", file_path=img, media_type="photo", width=100, height=100, spot_name="網走", captured_at=datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)),
         "m2": MediaItem(media_id="m2", file_path=img, media_type="photo", width=100, height=100, spot_name="網走", captured_at=datetime(2026, 12, 8, 11, 0, tzinfo=timezone.utc)),
@@ -106,7 +106,7 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
         "m4": MediaItem(media_id="m4", file_path=img, media_type="photo", width=100, height=100, spot_name="札幌", captured_at=datetime(2026, 12, 8, 18, 0, tzinfo=timezone.utc)),
     }
     edl_1 = EditDecisionList(
-        title="AI 亂寫的詩意標題",
+        title="北海道冬日美食散策",
         subtitle="亂寫副標題",
         music_id="none",
         target_duration_sec=8.8,
@@ -114,10 +114,21 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
     )
     plan = plan_duration(target_duration_sec=8.8, available_count=4, pace="balanced")
     san_1 = _sanitize_edl(edl_1, items_1, {}, [], plan)
-    assert san_1.title == "網走 · 旭川 · 札幌"
+    assert san_1.title == "北海道冬日美食散策"
     assert san_1.subtitle == "2026/12/08"
 
-    # 2. Multi-day same year + > 3 long places -> trimmed to 2 endpoints (> 20 chars) + "YYYY/MM/DD - MM/DD"
+    # 1b. Category-polluted or shop-list title is rejected and falls back to clean 2-endpoint area title
+    edl_bad_title = EditDecisionList(
+        title="日式丼飯與炒飯專賣店（伝説のすた丼屋）・咖啡廳・烘焙甜點",
+        subtitle="",
+        music_id="none",
+        target_duration_sec=8.8,
+        clips=[EDLClip(media_id=mid, duration_sec=2.2) for mid in ("m1", "m2", "m3", "m4")],
+    )
+    san_bad = _sanitize_edl(edl_bad_title, items_1, {}, [], plan)
+    assert san_bad.title == "網走 · 札幌"
+
+    # 2. Multi-day same year + placeholder title -> falls back to 2 endpoints + "YYYY/MM/DD - MM/DD"
     items_2 = {
         "a": MediaItem(media_id="a", file_path=img, media_type="photo", width=100, height=100, spot_name="高松中央商店街", captured_at=datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)),
         "b": MediaItem(media_id="b", file_path=img, media_type="photo", width=100, height=100, spot_name="小豆島橄欖公園", captured_at=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)),
@@ -135,7 +146,7 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
     assert san_2.title == "高松中央商店街 · 屋島展望台"
     assert san_2.subtitle == "2026/12/16 - 12/19"
 
-    # 3. Cross-year + missing place labels -> fallback title + "YYYY/MM/DD - YYYY/MM/DD"
+    # 3. Cross-year + missing place labels -> keeps valid title + "YYYY/MM/DD - YYYY/MM/DD"
     items_3 = {
         "x": MediaItem(media_id="x", file_path=img, media_type="photo", width=100, height=100, captured_at=datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)),
         "y": MediaItem(media_id="y", file_path=img, media_type="photo", width=100, height=100, captured_at=datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)),
@@ -165,3 +176,41 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
     san_4 = _sanitize_edl(edl_4, items_4, {}, [], plan, fallback_subtitle="2026-12-16 ~ 2026-12-18")
     assert san_4.title == "栗林公園"
     assert san_4.subtitle == "2026/12/16 - 12/18"
+
+
+def test_sanitize_edl_groups_same_area_chapters_without_ping_pong(tmp_path: Path):
+    from datetime import datetime, timezone
+    from auto_video_editor.stages.director import _sanitize_edl
+
+    img = tmp_path / "p.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0test")
+
+    # Interleaved Sapporo & Otaru clips, plus a Sapporo clip with missing EXIF captured_at
+    items = {
+        "sp_1": MediaItem(media_id="sp_1", file_path=img, media_type="photo", width=100, height=100, cluster_id="area_01", spot_name="札幌", captured_at=datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)),
+        "ot_1": MediaItem(media_id="ot_1", file_path=img, media_type="photo", width=100, height=100, cluster_id="area_02", spot_name="小樽", captured_at=datetime(2026, 12, 12, 13, 0, tzinfo=timezone.utc)),
+        "sp_2": MediaItem(media_id="sp_2", file_path=img, media_type="photo", width=100, height=100, cluster_id="area_01", spot_name="札幌", captured_at=datetime(2026, 12, 12, 11, 0, tzinfo=timezone.utc)),
+        "sp_no_exif": MediaItem(media_id="sp_no_exif", file_path=img, media_type="photo", width=100, height=100, cluster_id="area_01", spot_name="札幌", captured_at=None),
+        "ot_2": MediaItem(media_id="ot_2", file_path=img, media_type="photo", width=100, height=100, cluster_id="area_02", spot_name="小樽", captured_at=datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)),
+    }
+    edl = EditDecisionList(
+        title="札幌・小樽美食旅記",
+        music_id="none",
+        target_duration_sec=11.0,
+        clips=[
+            EDLClip(media_id="ot_2", duration_sec=2.2, landmark_label="烘焙甜點"),
+            EDLClip(media_id="sp_2", duration_sec=2.2, landmark_label="伝説のすた丼屋"),
+            EDLClip(media_id="ot_1", duration_sec=2.2),
+            EDLClip(media_id="sp_no_exif", duration_sec=2.2),
+            EDLClip(media_id="sp_1", duration_sec=2.2),
+        ],
+    )
+    plan = plan_duration(target_duration_sec=11.0, available_count=5, pace="balanced")
+    san = _sanitize_edl(edl, items, {}, [], plan)
+
+    ordered_ids = [c.media_id for c in san.clips]
+    # All Sapporo clips (area_01) come first contiguously, then all Otaru clips (area_02)
+    assert ordered_ids[:3] == ["sp_1", "sp_2", "sp_no_exif"]
+    assert ordered_ids[3:] == ["ot_1", "ot_2"]
+    assert all(c.landmark_label == "札幌" for c in san.clips[:3])
+    assert all(c.landmark_label == "小樽" for c in san.clips[3:])

@@ -212,11 +212,8 @@ def _collect_trip_highlight_inputs(
         all_dishes = [str(x).strip() for x in (menu.get("allDishes") or []) if str(x).strip()]
         summary = str(menu.get("summary") or "").strip()
         rest_type = str(menu.get("restaurantType") or menu.get("title") or "").strip()
-        loc_or_store = (
-            sanitize_location_label(menu.get("location") or menu.get("spotName"))
-            or sanitize_location_label(menu.get("storeName") or menu.get("title"))
-            or sanitize_location_label(rest_type)
-        )
+        # Only trust explicit geographic location/spotName; never leak restaurantType/storeName as a location badge
+        loc_only = sanitize_location_label(menu.get("location") or menu.get("spotName"))
         uploader = str(menu.get("author") or "Traveler").strip() or "Traveler"
         lat = menu.get("lat") if isinstance(menu.get("lat"), (int, float)) else None
         lng = menu.get("lng") if isinstance(menu.get("lng"), (int, float)) else None
@@ -230,7 +227,7 @@ def _collect_trip_highlight_inputs(
                     "uploader": uploader,
                     "lat": lat,
                     "lng": lng,
-                    "spot_name": loc_or_store or None,
+                    "spot_name": loc_only or None,
                     "is_anonymous": False,
                     "created_at_ms": created_ms,
                 }

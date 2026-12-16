@@ -433,6 +433,7 @@ def test_collect_storage_entries_promotes_ai_menu_photos_with_place_labels():
         {
             "id": "menu-1",
             "title": "札幌湯咖哩名店",
+            "storeName": "日式丼飯與炒飯專賣店（伝説のすた丼屋）",
             "restaurantType": "湯咖哩",
             "storagePath": "trips/t/media/menus/curry.jpg",
             "lat": 43.062,
@@ -471,6 +472,8 @@ def test_collect_storage_entries_promotes_ai_menu_photos_with_place_labels():
         "trips/t/media/menus/curry.jpg",
         "trips/t/media/menus/don_preview.jpg",
     }
-    assert by_path["trips/t/media/menus/curry.jpg"]["spot_name"] == "札幌湯咖哩名店"
+    # Small shop names / restaurantType / title must NEVER leak into spot_name
+    assert by_path["trips/t/media/menus/curry.jpg"]["spot_name"] is None
     assert by_path["trips/t/media/menus/curry.jpg"]["lat"] == 43.062
+    # Explicit sanitized location is preserved
     assert by_path["trips/t/media/menus/don_preview.jpg"]["spot_name"] == "函館朝市"

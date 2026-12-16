@@ -194,3 +194,90 @@ def test_local_director_covers_clusters_and_respects_no_captions(tmp_path: Path)
     )
     assert all(c.caption_text is None for c in edl_no_cap.clips)
     assert len(edl_no_cap.story_cards) == 0
+
+
+def test_sanitize_location_label_blocks_generic_shops_and_categories():
+    from auto_video_editor.stages.geo_context import (
+        is_generic_shop_or_category_label,
+        sanitize_location_label,
+    )
+
+    bad_labels = [
+        "日式丼飯與炒飯專賣店（伝説のすた丼屋）",
+        "咖啡廳",
+        "烘焙甜點",
+        "拉麵店",
+        "午餐時段",
+    ]
+    for lbl in bad_labels:
+        assert is_generic_shop_or_category_label(lbl) or sanitize_location_label(lbl) is None
+        assert sanitize_location_label(lbl) is None
+
+    assert sanitize_location_label("札幌") == "札幌"
+    assert sanitize_location_label("小樽運河") == "小樽運河"
+    assert sanitize_location_label("白良濱白色沙灘") == "白良濱白色沙灘"
+
+
+def test_area_clustering_merges_same_area_and_never_broadcasts_vision_shops(tmp_path: Path, monkeypatch):
+    from auto_video_editor.stages import geo_context as gc
+
+    t0 = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+    # Two photos ~1.2 km apart in Sapporo, plus one photo 35 km away in Otaru
+    items = [
+        MediaItem(
+            media_id="s1",
+            file_path=tmp_path / "s1.jpg",
+            media_type="photo",
+            width=1080,
+            height=1920,
+            captured_at=t0,
+            lat=43.0620,
+            lng=141.3540,
+            spot_name="日式丼飯與炒飯專賣店（伝説のすた丼屋）",
+        ),
+        MediaItem(
+            media_id="s2",
+            file_path=tmp_path / "s2.jpg",
+            media_type="photo",
+            width=1080,
+            height=1920,
+            captured_at=t0,
+            lat=43.0520,
+            lng=141.3540,
+        ),
+        MediaItem(
+            media_id="o1",
+            file_path=tmp_path / "o1.jpg",
+            media_type="photo",
+            width=1080,
+            height=1920,
+            captured_at=t0,
+            lat=43.1907,
+            lng=140.9947,
+        ),
+    ]
+    features = {
+        "s1": VisionFeatures(media_id="s1", landmarks=["伝説のすた丼屋"]),
+        "s2": VisionFeatures(media_id="s2", landmarks=["CAFÉ de CRIE"]),
+        "o1": VisionFeatures(media_id="o1", landmarks=["烘焙甜點"]),
+    }
+
+    def fake_reverse(lat: float, lng: float) -> str:
+        return "小樽市" if lng < 141.1 else "札幌市"
+
+    monkeypatch.setattr(gc, "_reverse_geocode_nominatim", fake_reverse)
+
+    clusters = cluster_media_by_location(
+        items,
+        features,
+        spots=[],
+        radius_m=400.0,
+        area_radius_m=2500.0,
+        enable_reverse_geocode=True,
+    )
+    assert len(clusters) == 2
+    assert items[0].cluster_id == items[1].cluster_id
+    assert items[0].spot_name == "札幌市"
+    assert items[1].spot_name == "札幌市"
+    assert items[2].spot_name == "小樽市"
+    assert items[2].cluster_id != items[0].cluster_id

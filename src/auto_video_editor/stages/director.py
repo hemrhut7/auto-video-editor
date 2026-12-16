@@ -24,7 +24,7 @@ from ..models import (
     StoryCard,
     VisionFeatures,
 )
-from .geo_context import sanitize_location_label
+from .geo_context import is_generic_shop_or_category_label, sanitize_location_label
 from .video_selector import (
     clamp_video_segment,
     compute_fallback_video_segment,
@@ -108,25 +108,93 @@ def format_highlight_title(
     media_map: dict[str, MediaItem],
     fallback_title: str = "",
 ) -> str:
-    """Build deterministic place/landmark title from chronologically ordered clips."""
+    """Build deterministic clean area title (max 2 unique regions) as fallback when AI title is absent."""
     places: list[str] = []
     for clip in clips:
         item = media_map.get(clip.media_id)
-        lbl = sanitize_location_label(clip.landmark_label) or (
-            sanitize_location_label(item.spot_name) if item else None
+        lbl = (
+            (sanitize_location_label(item.spot_name) if item else None)
+            or sanitize_location_label(clip.landmark_label)
         )
         if lbl and lbl not in places:
             places.append(lbl)
     if not places:
         return str(fallback_title or "").strip()
-    if len(places) > 3:
-        picked = [places[0], places[len(places) // 2], places[-1]]
-    else:
-        picked = places
-    joined = " · ".join(picked)
-    if len(picked) == 3 and len(joined) > 20:
-        joined = f"{picked[0]} · {picked[-1]}"
-    return joined
+    if len(places) >= 2:
+        return f"{places[0]} · {places[-1]}"
+    return places[0]
+
+
+_PLACEHOLDER_TITLES = {"旅遊精華", "旅程精華", "travel highlight", "daily highlight", "highlight"}
+
+
+def _is_valid_thematic_title(raw_title: Optional[str]) -> bool:
+    """Return True if an AI-generated cover title is clean, thematic, and free of shop/category dumps."""
+    text = str(raw_title or "").strip()
+    if not text or len(text) < 2 or len(text) > 24:
+        return False
+    if text.lower() in _PLACEHOLDER_TITLES:
+        return False
+    if is_generic_shop_or_category_label(text):
+        return False
+    return True
+
+
+def _order_clips_by_area_chapters(
+    clips: list[EDLClip],
+    media_map: dict[str, MediaItem],
+) -> list[EDLClip]:
+    """
+    Merge clips from the same geographic area into contiguous chapters ordered by each
+    chapter's representative (median) timestamp, then chronologically within each chapter.
+    Eliminates cross-area ping-ponging and keeps no-EXIF GPS clips inside their area chapter.
+    """
+    if len(clips) <= 1:
+        return list(clips)
+
+    chapters: dict[str, list[tuple[int, EDLClip]]] = {}
+    chapter_order: list[str] = []
+    for idx, clip in enumerate(clips):
+        item = media_map.get(clip.media_id)
+        area_key = (
+            (item.cluster_id if item and item.cluster_id else None)
+            or (sanitize_location_label(item.spot_name) if item else None)
+            or sanitize_location_label(clip.landmark_label)
+            or "__nogps__"
+        )
+        if area_key not in chapters:
+            chapters[area_key] = []
+            chapter_order.append(area_key)
+        chapters[area_key].append((idx, clip))
+
+    def _chapter_sort_key(area_key: str) -> tuple[int, float, int]:
+        entries = chapters[area_key]
+        ts_list = sorted(
+            media_map[c.media_id].captured_at.timestamp()
+            for _, c in entries
+            if c.media_id in media_map and media_map[c.media_id].captured_at is not None
+        )
+        first_idx = entries[0][0]
+        if not ts_list:
+            return (1, float(first_idx), first_idx)
+        median_ts = ts_list[len(ts_list) // 2]
+        return (0, median_ts, first_idx)
+
+    ordered_keys = sorted(chapter_order, key=_chapter_sort_key)
+    result: list[EDLClip] = []
+    for area_key in ordered_keys:
+        entries = chapters[area_key]
+        entries.sort(
+            key=lambda pair: (
+                0 if media_map[pair[1].media_id].captured_at is not None else 1,
+                media_map[pair[1].media_id].captured_at.timestamp()
+                if media_map[pair[1].media_id].captured_at is not None
+                else float(pair[0]),
+                pair[0],
+            )
+        )
+        result.extend(pair[1] for pair in entries)
+    return result
 
 
 def format_highlight_date_subtitle(
@@ -234,11 +302,10 @@ def _sanitize_edl(
             clip.end_sec = 0.0
             clip.duration_sec = round(max(1.0, min(clip.duration_sec, 6.0)), 3)
 
-        clip.landmark_label = sanitize_location_label(clip.landmark_label)
-        if not clip.landmark_label:
-            feat = features_map.get(item.media_id)
-            feat_lm = sanitize_location_label(feat.landmarks[0]) if feat and feat.landmarks else None
-            clip.landmark_label = feat_lm or sanitize_location_label(item.spot_name)
+        # Strictly prefer verified area / major itinerary spot name; never leak unverified shop/category labels
+        verified_area = sanitize_location_label(item.spot_name)
+        ai_label = sanitize_location_label(clip.landmark_label)
+        clip.landmark_label = verified_area or ai_label
 
         clip.award_badge = None
 
@@ -294,18 +361,8 @@ def _sanitize_edl(
                 )
             )
 
-    # Enforce strict chronological ordering by captured_at (preserving relative order when missing)
-    indexed_clips = list(enumerate(sanitized_clips))
-    indexed_clips.sort(
-        key=lambda pair: (
-            0 if media_map[pair[1].media_id].captured_at is not None else 1,
-            media_map[pair[1].media_id].captured_at.timestamp()
-            if media_map[pair[1].media_id].captured_at is not None
-            else float(pair[0]),
-            pair[0],
-        )
-    )
-    sanitized_clips = [pair[1] for pair in indexed_clips]
+    # Group same-area clips into contiguous chapters ordered chronologically (no route ping-pong)
+    sanitized_clips = _order_clips_by_area_chapters(sanitized_clips, media_map)
     n_clips = len(sanitized_clips)
     for idx, c in enumerate(sanitized_clips):
         if idx == 0:
@@ -319,7 +376,11 @@ def _sanitize_edl(
 
     # Standalone story cards (quote wall and menu cards) are disabled.
     edl.story_cards = []
-    edl.title = format_highlight_title(sanitized_clips, media_map, fallback_title=edl.title)
+    raw_ai_title = str(edl.title or "").strip()
+    if _is_valid_thematic_title(raw_ai_title):
+        edl.title = raw_ai_title
+    else:
+        edl.title = format_highlight_title(sanitized_clips, media_map, fallback_title=raw_ai_title)
     edl.subtitle = format_highlight_date_subtitle(
         sanitized_clips,
         media_map,
@@ -688,7 +749,7 @@ class GeminiDirector(Director):
             "\n   - 全片嚴禁出現任何發言者或團員名字（包含 caption_text、story_cards 與 credits，credits 一律回傳 []）。"
             "\n   - 若入選照片本身帶有 quote_text，系統會自動補上該留言內容；你也可在 caption_text 保留精煉原句（不可寫出名字，不限 18 字）；其餘無留言照片（包含菜單翻譯照片）保持 caption_text=null。"
             "\n   - 禁止生成任何獨立轉場卡片牆（包含留言卡與美食卡），story_cards 一律設為 []。"
-            "\n   - 若選中來自 AI 菜單翻譯的照片，只須在該片段的 landmark_label 顯示地名、店名或餐廳類型（參考 spot_name），不要在畫面列出菜色明細。"
+            "\n   - 若選中來自 AI 菜單翻譯的照片，只須在該片段的 landmark_label 填寫該張照片的大區地名或行程主要景點名（參考 spot_name / location_clusters.place_name），嚴禁填入具體小店名、餐廳分類詞（如「專賣店」「咖啡廳」「烘焙甜點」）或菜色明細。"
             if enable_captions
             else "\n8. 定位與留言輔助：請參考 location_clusters、board_quotes 與 ai_menus 進行選片與排序，但所有片段的 caption_text 設為 null，story_cards 設為 []，credits 設為 []。"
         )
@@ -708,10 +769,10 @@ class GeminiDirector(Director):
 任務要求：
 1. 目標總長度：{duration_plan.target_duration_sec} 秒（請讓所有 clips 的 duration_sec 總和盡量等於 {duration_plan.target_duration_sec} 秒）。
 2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），請嚴格依照素材的拍攝時間（captured_at）先後順序排列，呈現真實旅途回憶動線。
-3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，避免連續出現相同場景；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 必須填寫真實景點或地名（可參考 spot_name、landmarks 或 location_clusters.place_name），嚴禁填入「早餐時段」「午餐時段」「晚餐時段」等時段名稱。
+3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，同一個大地區的素材請集中連貫安排，避免跨城市來回跳動；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 僅可填寫大區域地名或行程表主要景點名（嚴格參考 spot_name 或 location_clusters.place_name），嚴禁填入具體小店名、餐廳分類詞（如「專賣店」「咖啡廳」「烘焙甜點」）或「早餐時段」等時段名稱。
 4. 短片處理：若選中 type="video" 的素材，請優先採用 recommended_start_sec ～ recommended_end_sec（長度維持 3.0～6.0 秒；若該影片原長短於 3.0 秒，則設定 start_sec=0.0 至原片完整結尾，不強制延長或循環）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
-6. 地點主標題與日期副標題：主標題 title 請只填寫本集代表地名或景點名稱（例如「網走 · 旭川 · 札幌」，嚴禁加入詩意形容詞或故事副標，≤ 18 字）；副標題 subtitle 請只填寫日期（例如「2026/12/12」或「2026/12/07 - 12/12」，參考 {subtitle}）。{scenic_instruction}{story_card_instruction}
+6. 主題式主標題與日期副標題：主標題 title 請撰寫自然、有畫面感的「地區＋主題」旅遊標題（例如「札幌・小樽美食散策」、「函館冬日溫泉旅記」，≤ 18 字），嚴禁將餐廳分類詞或具體小店名串接成標題；副標題 subtitle 請只填寫日期（例如「2026/12/12」或「2026/12/07 - 12/12」，參考 {subtitle}）。{scenic_instruction}{story_card_instruction}
 9. 旅程記憶壓縮（updated_story_summary）：請結合【前情提要】與本集新發生的亮點（關鍵景點、吃過的餐廳美食、搞笑事件或任務冠軍），輸出更新後的「按日／按集條列式」繁體中文旅程記憶摘要（400～600 字以內，每集約 1～2 句精煉重點，供下一集延續敘事）。{memory_section}
 
 景點空間分群摘要 (JSON)：

@@ -91,13 +91,25 @@ def _build_map_transitions(
     media_map: dict,
     bounds: Optional[dict[str, float]] = None,
     *,
-    min_distance_km: float = 5.0,
+    min_distance_km: float = 10.0,
     max_transitions: Optional[int] = None,
     duration_sec: float = 2.2,
+    target_duration_sec: Optional[float] = None,
+    max_transition_ratio: float = 0.15,
 ) -> list[MapTransition]:
     if len(edl.clips) < 2:
         return []
     candidates: list[MapTransition] = []
+    visited_areas: set[str] = set()
+    first_item = media_map.get(edl.clips[0].media_id)
+    first_area = (
+        (first_item.cluster_id if first_item and first_item.cluster_id else None)
+        or sanitize_location_label(edl.clips[0].landmark_label or (first_item.spot_name if first_item else None))
+        or ""
+    )
+    if first_area:
+        visited_areas.add(first_area)
+
     for idx in range(len(edl.clips) - 1):
         c1, c2 = edl.clips[idx], edl.clips[idx + 1]
         m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
@@ -105,10 +117,17 @@ def _build_map_transitions(
             continue
         if bounds is not None and not (_in_bounds(m1.lat, m1.lng, bounds) and _in_bounds(m2.lat, m2.lng, bounds)):
             continue
+        from_lbl = sanitize_location_label(c1.landmark_label or m1.spot_name) or ""
+        to_lbl = sanitize_location_label(c2.landmark_label or m2.spot_name) or ""
+        from_area = (m1.cluster_id or from_lbl)
+        to_area = (m2.cluster_id or to_lbl)
+        # Never insert map transition within the same area or when ping-ponging back to an already-visited area
+        if from_area and to_area and (from_area == to_area or to_area in visited_areas):
+            continue
         dist = _haversine_km(m1.lat, m1.lng, m2.lat, m2.lng)
-        if dist > min_distance_km:
-            from_lbl = sanitize_location_label(c1.landmark_label or m1.spot_name) or ""
-            to_lbl = sanitize_location_label(c2.landmark_label or m2.spot_name) or ""
+        if dist >= min_distance_km:
+            if to_area:
+                visited_areas.add(to_area)
             candidates.append(
                 MapTransition(
                     after_clip_index=idx + 1,
@@ -122,9 +141,19 @@ def _build_map_transitions(
                     duration_sec=duration_sec,
                 )
             )
-    if max_transitions is not None and max_transitions > 0 and len(candidates) > max_transitions:
-        candidates.sort(key=lambda t: t.distance_km, reverse=True)
-        candidates = candidates[:max_transitions]
+    effective_cap = max_transitions
+    if target_duration_sec is not None and target_duration_sec > 0 and max_transition_ratio > 0 and duration_sec > 0:
+        ratio_cap = int((float(target_duration_sec) * float(max_transition_ratio)) // float(duration_sec))
+        if effective_cap is None:
+            effective_cap = max(0, ratio_cap)
+        else:
+            effective_cap = min(effective_cap, max(0, ratio_cap))
+    if effective_cap is not None:
+        if effective_cap <= 0:
+            return []
+        if len(candidates) > effective_cap:
+            candidates.sort(key=lambda t: t.distance_km, reverse=True)
+            candidates = candidates[:effective_cap]
     candidates.sort(key=lambda t: t.after_clip_index)
     prior: list[list[float]] = []
     for t in candidates:
@@ -384,11 +413,18 @@ def run_pipeline(
             past_titles=config.past_titles,
         )
 
-        # Populate map transitions (>= 5 km between consecutive stops, unlimited count, cumulative route tracking)
+        # Populate map transitions (>= 10 km between distinct area chapters, capped at <= 15% of total video duration)
         media_map = {m.media_id: m for m in candidates}
         map_bounds = config.handdrawn_map_bounds if config.map_tile_source == "handdrawn" else None
         edl.map_transitions = _build_map_transitions(
-            edl, media_map, map_bounds, min_distance_km=5.0, max_transitions=None, duration_sec=2.2
+            edl,
+            media_map,
+            map_bounds,
+            min_distance_km=10.0,
+            max_transitions=None,
+            duration_sec=2.2,
+            target_duration_sec=target_duration,
+            max_transition_ratio=0.15,
         )
         maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
         if is_auto_duration:
