@@ -281,3 +281,97 @@ def test_area_clustering_merges_same_area_and_never_broadcasts_vision_shops(tmp_
     assert items[1].spot_name == "札幌市"
     assert items[2].spot_name == "小樽市"
     assert items[2].cluster_id != items[0].cluster_id
+
+
+def test_infer_locations_by_capture_time_matches_nearby_anchor_and_skips_conflicts(tmp_path: Path):
+    from auto_video_editor.stages.geo_context import infer_locations_by_capture_time
+
+    anchor_kotohira = MediaItem(
+        media_id="a1",
+        file_path=tmp_path / "a1.jpg",
+        media_type="photo",
+        width=1080,
+        height=1920,
+        captured_at=datetime(2026, 12, 18, 13, 15, 0),
+        has_exif_captured_at=True,
+        uploader="寶包",
+        lat=34.183988,
+        lng=133.809390,
+        spot_name="金刀比羅宮",
+        coord_source="mission_spot",
+    )
+    delayed_photo_near_kotohira = MediaItem(
+        media_id="u1",
+        file_path=tmp_path / "u1.jpg",
+        media_type="photo",
+        width=1080,
+        height=1920,
+        captured_at=datetime(2026, 12, 18, 13, 25, 0),
+        has_exif_captured_at=True,
+        uploader="寶包",
+        lat=None,
+        lng=None,
+    )
+    far_time_photo = MediaItem(
+        media_id="u2",
+        file_path=tmp_path / "u2.jpg",
+        media_type="photo",
+        width=1080,
+        height=1920,
+        captured_at=datetime(2026, 12, 18, 17, 0, 0),
+        has_exif_captured_at=True,
+        uploader="寶包",
+        lat=None,
+        lng=None,
+    )
+    # Two conflicting anchors >1 km apart near 15:00 -> must NOT guess
+    anchor_c1 = MediaItem(
+        media_id="c1",
+        file_path=tmp_path / "c1.jpg",
+        media_type="photo",
+        width=1080,
+        height=1920,
+        captured_at=datetime(2026, 12, 18, 14, 55, 0),
+        has_exif_captured_at=True,
+        uploader="旅伴A",
+        lat=34.166082,
+        lng=133.884666,
+        spot_name="國營讚岐滿濃公園",
+        coord_source="mission_spot",
+    )
+    anchor_c2 = MediaItem(
+        media_id="c2",
+        file_path=tmp_path / "c2.jpg",
+        media_type="photo",
+        width=1080,
+        height=1920,
+        captured_at=datetime(2026, 12, 18, 15, 5, 0),
+        has_exif_captured_at=True,
+        uploader="旅伴B",
+        lat=34.247056,
+        lng=133.932912,
+        spot_name="呆呆獸公園",
+        coord_source="mission_spot",
+    )
+    ambiguous_photo = MediaItem(
+        media_id="u3",
+        file_path=tmp_path / "u3.jpg",
+        media_type="photo",
+        width=1080,
+        height=1920,
+        captured_at=datetime(2026, 12, 18, 15, 0, 0),
+        has_exif_captured_at=True,
+        uploader="旅伴C",
+        lat=None,
+        lng=None,
+    )
+
+    items = [anchor_kotohira, delayed_photo_near_kotohira, far_time_photo, anchor_c1, anchor_c2, ambiguous_photo]
+    inferred = infer_locations_by_capture_time(items, max_time_diff_sec=1800.0)
+    assert inferred == 1
+    assert delayed_photo_near_kotohira.lat == anchor_kotohira.lat
+    assert delayed_photo_near_kotohira.lng == anchor_kotohira.lng
+    assert delayed_photo_near_kotohira.spot_name == "金刀比羅宮"
+    assert delayed_photo_near_kotohira.coord_source == "time_inferred"
+    assert far_time_photo.lat is None and far_time_photo.lng is None
+    assert ambiguous_photo.lat is None and ambiguous_photo.lng is None

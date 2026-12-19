@@ -69,20 +69,6 @@ def main() -> int:
     exclude_consumed = not force_reinclude
     highlight_state = load_highlight_state(db, trip_id, exclude_date_key=target_date)
 
-    source = FirebaseMediaSource(
-        trip_id=trip_id,
-        target_dates=covered_dates,
-        bucket_name=bucket_name,
-        firestore_client=db,
-        storage_client=storage_client,
-        incremental=use_incremental,
-        upper_bound_date=target_date,
-        consumed_storage_paths=set(highlight_state["consumedStoragePaths"]),
-        consumed_quote_ids=set(highlight_state["consumedQuoteIds"]),
-        consumed_menu_ids=set(highlight_state["consumedMenuIds"]),
-        exclude_consumed=exclude_consumed,
-    )
-
     parsed_dates: list[date] = []
     for ds in covered_dates:
         try:
@@ -109,6 +95,20 @@ def main() -> int:
             bucket_name=bucket_name,
             trip_id=trip_id,
             temp_dir=tmp_path,
+        )
+        source = FirebaseMediaSource(
+            trip_id=trip_id,
+            target_dates=covered_dates,
+            bucket_name=bucket_name,
+            firestore_client=db,
+            storage_client=storage_client,
+            incremental=use_incremental,
+            upper_bound_date=target_date,
+            consumed_storage_paths=set(highlight_state["consumedStoragePaths"]),
+            consumed_quote_ids=set(highlight_state["consumedQuoteIds"]),
+            consumed_menu_ids=set(highlight_state["consumedMenuIds"]),
+            exclude_consumed=exclude_consumed,
+            tz_offset_hours=float(visual_cfg.get("tz_offset_hours", 9.0)),
         )
 
         # Pre-fetch quotes & menus via source right after Stage 1 loads them

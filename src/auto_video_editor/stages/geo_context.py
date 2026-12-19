@@ -391,3 +391,94 @@ def attach_quotes_to_media(
             matched_count += 1
 
     return matched_count
+
+
+def _naive_local_ts(dt: datetime) -> float:
+    """Convert datetime to comparable seconds (stripping tzinfo so naive local EXIF timestamps compare consistently)."""
+    if dt.tzinfo is not None:
+        return dt.replace(tzinfo=None).timestamp()
+    return dt.timestamp()
+
+
+def infer_locations_by_capture_time(
+    items: list[MediaItem],
+    *,
+    max_time_diff_sec: float = 1800.0,
+    max_conflict_dist_m: float = 1000.0,
+) -> int:
+    """
+    Infer coordinates (and optional spot_name) for EXIF-timestamped media missing GPS
+    (e.g. Android Photo Picker stripped GPS or stale hotel device GPS was rejected)
+    by matching nearby anchored media captured within max_time_diff_sec on the same day.
+    Refuses to guess if conflicting distant anchors (> max_conflict_dist_m) exist nearby.
+    """
+    if not items or max_time_diff_sec <= 0:
+        return 0
+
+    anchors: list[MediaItem] = [
+        m
+        for m in items
+        if m.lat is not None
+        and m.lng is not None
+        and m.captured_at is not None
+        and (m.has_exif_captured_at or m.coord_source in ("exif", "gps", "device"))
+    ]
+    if not anchors:
+        return 0
+
+    inferred_count = 0
+    for item in items:
+        if item.lat is not None and item.lng is not None:
+            continue
+        if not item.has_exif_captured_at or item.captured_at is None:
+            continue
+
+        item_ts = _naive_local_ts(item.captured_at)
+        item_date = item.captured_at.date()
+        nearby: list[tuple[float, MediaItem]] = []
+        for anchor in anchors:
+            if anchor.media_id == item.media_id or anchor.captured_at is None:
+                continue
+            if anchor.captured_at.date() != item_date:
+                continue
+            dt_sec = abs(_naive_local_ts(anchor.captured_at) - item_ts)
+            if dt_sec <= max_time_diff_sec:
+                nearby.append((dt_sec, anchor))
+
+        if not nearby:
+            continue
+
+        same_uploader = [
+            pair
+            for pair in nearby
+            if item.uploader
+            and item.uploader != "Traveler"
+            and pair[1].uploader == item.uploader
+        ]
+        pool = same_uploader if same_uploader else nearby
+        best_dt, best_anchor = min(pool, key=lambda pair: pair[0])
+
+        # Safety guard: abort if another anchor at a similarly close time is > max_conflict_dist_m away
+        conflict_window = max(600.0, best_dt * 1.5)
+        has_conflict = False
+        for other_dt, other_anchor in pool:
+            if other_anchor.media_id == best_anchor.media_id:
+                continue
+            if other_dt > conflict_window:
+                continue
+            assert best_anchor.lat is not None and best_anchor.lng is not None
+            assert other_anchor.lat is not None and other_anchor.lng is not None
+            if haversine_meters(best_anchor.lat, best_anchor.lng, other_anchor.lat, other_anchor.lng) > max_conflict_dist_m:
+                has_conflict = True
+                break
+        if has_conflict:
+            continue
+
+        item.lat = best_anchor.lat
+        item.lng = best_anchor.lng
+        item.coord_source = "time_inferred"
+        if not item.spot_name and best_anchor.spot_name:
+            item.spot_name = best_anchor.spot_name
+        inferred_count += 1
+
+    return inferred_count

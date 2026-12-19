@@ -29,6 +29,9 @@ class MediaItem(BaseModel):
     thumbnail_path: Optional[Path] = None
     lat: Optional[float] = None
     lng: Optional[float] = None
+    has_exif_gps: bool = False
+    has_exif_captured_at: bool = False
+    coord_source: str = ""
     spot_name: Optional[str] = None
     cluster_id: Optional[str] = None
     quote_text: Optional[str] = None

@@ -2,17 +2,58 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from ..models import MediaItem, MenuHighlightEntry, PipelineReport, QuoteEntry
-from .geo_context import sanitize_location_label
+from .geo_context import infer_locations_by_capture_time, sanitize_location_label
 from .loader import LocalFolderSource, MediaSource
 
 HIGHLIGHT_STATE_DOC_ID = "_state"
 MAX_TRIP_STORY_SUMMARY_CHARS = 800
 MAX_PAST_TITLES = 15
+STALE_DEVICE_UPLOAD_DELAY_SEC = 1800.0
+
+
+def _ms_to_local_naive(ms: float, tz_offset_hours: float = 9.0) -> datetime:
+    tz = timezone(timedelta(hours=float(tz_offset_hours)))
+    return datetime.fromtimestamp(float(ms) / 1000.0, tz=tz).replace(tzinfo=None)
+
+
+def _should_trust_firestore_coords(
+    item: MediaItem,
+    meta: dict[str, Any],
+    *,
+    tz_offset_hours: float = 9.0,
+    max_device_delay_sec: float = STALE_DEVICE_UPLOAD_DELAY_SEC,
+) -> bool:
+    """
+    Decide whether Firestore upload coordinates should be applied to an item lacking EXIF GPS.
+    - Explicit EXIF or mission spot coordinates are always trusted.
+    - Device/upload-time GPS is rejected when the photo has a real EXIF capture timestamp
+      that is more than max_device_delay_sec away from upload time (e.g. batch uploading back at a hotel).
+    """
+    if meta.get("lat") is None or meta.get("lng") is None:
+        return False
+    coord_source = str(meta.get("coord_source") or "").strip().lower()
+    if coord_source in ("exif", "mission_spot", "simulated_gps"):
+        return True
+    if item.has_exif_captured_at and item.captured_at is not None and meta.get("created_at_ms"):
+        try:
+            tz = timezone(timedelta(hours=float(tz_offset_hours)))
+            uploaded_local = _ms_to_local_naive(float(meta["created_at_ms"]), tz_offset_hours)
+            captured_local = (
+                item.captured_at.astimezone(tz).replace(tzinfo=None)
+                if item.captured_at.tzinfo is not None
+                else item.captured_at
+            )
+            delay_sec = abs((uploaded_local - captured_local).total_seconds())
+            if delay_sec > float(max_device_delay_sec):
+                return False
+        except Exception:
+            pass
+    return True
 
 
 def _extract_date_key(doc: dict[str, Any]) -> str:
@@ -150,6 +191,7 @@ def _collect_trip_highlight_inputs(
                     "uploader": "Traveler" if is_anon else (speaker or "Traveler"),
                     "lat": lat,
                     "lng": lng,
+                    "coord_source": str(q.get("coordSource") or "").strip().lower(),
                     "is_anonymous": is_anon,
                     "created_at_ms": q.get("createdAtMs") if isinstance(q.get("createdAtMs"), (int, float)) else None,
                 }
@@ -194,6 +236,7 @@ def _collect_trip_highlight_inputs(
                     "uploader": uploader,
                     "lat": sub.get("lat") if isinstance(sub.get("lat"), (int, float)) else None,
                     "lng": sub.get("lng") if isinstance(sub.get("lng"), (int, float)) else None,
+                    "coord_source": str(sub.get("coordSource") or "").strip().lower(),
                     "spot_name": spot_name or None,
                     "is_anonymous": False,
                     "award_title": sub_award,
@@ -227,6 +270,7 @@ def _collect_trip_highlight_inputs(
                     "uploader": uploader,
                     "lat": lat,
                     "lng": lng,
+                    "coord_source": str(menu.get("coordSource") or "").strip().lower(),
                     "spot_name": loc_only or None,
                     "is_anonymous": False,
                     "created_at_ms": created_ms,
@@ -271,6 +315,7 @@ def load_trip_visual_config(
         "theme_bg_color": "",
         "handdrawn_map_path": None,
         "handdrawn_map_bounds": None,
+        "tz_offset_hours": 9.0,
     }
     try:
         snap = db.collection("trips").document(trip_id).get()
@@ -279,6 +324,11 @@ def load_trip_visual_config(
         srv = (snap.to_dict() or {}).get("serverConfig") or {}
         if not isinstance(srv, dict):
             return out
+        try:
+            if srv.get("tzOffsetHours") is not None:
+                out["tz_offset_hours"] = float(srv["tzOffsetHours"])
+        except (TypeError, ValueError):
+            pass
         tc = srv.get("themeColors") or {}
         if isinstance(tc, dict):
             out["theme_primary_color"] = str(tc.get("primary") or "").strip()
@@ -372,6 +422,7 @@ class FirebaseMediaSource(MediaSource):
         consumed_quote_ids: Optional[set[str]] = None,
         consumed_menu_ids: Optional[set[str]] = None,
         exclude_consumed: Optional[bool] = None,
+        tz_offset_hours: float = 9.0,
     ) -> None:
         self.trip_id = trip_id
         self.target_dates = [d.strip() for d in target_dates if d.strip()]
@@ -379,6 +430,7 @@ class FirebaseMediaSource(MediaSource):
         self._db = firestore_client
         self._storage = storage_client
         self.max_workers = max_workers
+        self.tz_offset_hours = float(tz_offset_hours)
         self.incremental = incremental
         self.exclude_consumed = incremental if exclude_consumed is None else bool(exclude_consumed)
         self.upper_bound_date = upper_bound_date or (self.target_dates[-1] if self.target_dates else "")
@@ -460,21 +512,25 @@ class FirebaseMediaSource(MediaSource):
             if meta.get("storage_path"):
                 item.storage_path = str(meta["storage_path"])
             item.uploader = meta.get("uploader", item.uploader)
-            if item.captured_at is None and meta.get("created_at_ms"):
+            if (item.captured_at is None or not item.has_exif_captured_at) and meta.get("created_at_ms"):
                 try:
-                    item.captured_at = datetime.fromtimestamp(float(meta["created_at_ms"]) / 1000.0)
+                    item.captured_at = _ms_to_local_naive(float(meta["created_at_ms"]), self.tz_offset_hours)
                 except Exception:
                     pass
-            if item.lat is None and meta.get("lat") is not None:
-                item.lat = float(meta["lat"])
-            if item.lng is None and meta.get("lng") is not None:
-                item.lng = float(meta["lng"])
+            if item.lat is None or item.lng is None:
+                if _should_trust_firestore_coords(item, meta, tz_offset_hours=self.tz_offset_hours):
+                    item.lat = float(meta["lat"])
+                    item.lng = float(meta["lng"])
+                    item.coord_source = str(meta.get("coord_source") or "firestore").strip().lower()
             if not item.spot_name and meta.get("spot_name"):
                 item.spot_name = str(meta["spot_name"])
             if meta.get("award_title"):
                 item.award_title = str(meta["award_title"])
             if meta.get("award_rank") is not None:
                 item.award_rank = int(meta["award_rank"])
+
+        infer_locations_by_capture_time(items)
+        items.sort(key=lambda m: m.captured_at or datetime.min)
         return items
 
 

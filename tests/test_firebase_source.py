@@ -477,3 +477,204 @@ def test_collect_storage_entries_promotes_ai_menu_photos_with_place_labels():
     assert by_path["trips/t/media/menus/curry.jpg"]["lat"] == 43.062
     # Explicit sanitized location is preserved
     assert by_path["trips/t/media/menus/don_preview.jpg"]["spot_name"] == "函館朝市"
+
+
+def test_stale_device_upload_coords_rejected_while_realtime_and_mission_spot_kept(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from auto_video_editor.models import MediaItem
+    from auto_video_editor.stages.firebase_source import (
+        _collect_storage_entries,
+        _should_trust_firestore_coords,
+    )
+
+    jst = timezone(timedelta(hours=9))
+    # Photo taken at 16:05 JST at Ritsurin Garden, uploaded at 23:10 JST from K's Hotel (delayed > 30m)
+    delayed_upload_ms = int(datetime(2026, 12, 16, 23, 10, 0, tzinfo=jst).timestamp() * 1000)
+    realtime_upload_ms = int(datetime(2026, 12, 16, 16, 15, 0, tzinfo=jst).timestamp() * 1000)
+
+    quotes = [
+        {
+            "id": "q-hotel-delayed",
+            "date": "2026-12-16",
+            "speaker": "寶包",
+            "lat": 34.346573,
+            "lng": 134.047588,
+            "coordSource": "device",
+            "createdAtMs": delayed_upload_ms,
+            "media": [{"storagePath": "trips/t/media/quotes/delayed.jpg"}],
+        },
+        {
+            "id": "q-realtime",
+            "date": "2026-12-16",
+            "speaker": "寶包",
+            "lat": 34.3299,
+            "lng": 134.0439,
+            "coordSource": "device",
+            "createdAtMs": realtime_upload_ms,
+            "media": [{"storagePath": "trips/t/media/quotes/realtime.jpg"}],
+        },
+    ]
+    missions = [
+        {
+            "id": "m-kotohira",
+            "dateKey": "2026-12-16",
+            "spotName": "金刀比羅宮",
+            "submissions": [
+                {
+                    "member": "寶包",
+                    "storagePath": "trips/t/media/missions/spot.jpg",
+                    "lat": 34.183988,
+                    "lng": 133.809390,
+                    "coordSource": "mission_spot",
+                    "createdAtMs": delayed_upload_ms,
+                }
+            ],
+        }
+    ]
+
+    entries, _ = _collect_storage_entries(quotes, missions, {"2026-12-16"})
+    by_path = {e["storage_path"]: e for e in entries}
+    assert by_path["trips/t/media/quotes/delayed.jpg"]["coord_source"] == "device"
+    assert by_path["trips/t/media/missions/spot.jpg"]["coord_source"] == "mission_spot"
+
+    item_with_exif_time = MediaItem(
+        media_id="m_1",
+        file_path=tmp_path / "delayed.jpg",
+        media_type="photo",
+        width=1080,
+        height=1920,
+        captured_at=datetime(2026, 12, 16, 16, 5, 0),  # naive local JST from EXIF
+        has_exif_captured_at=True,
+    )
+    # Delayed device upload (>30m gap) must NOT trust hotel device coordinates
+    assert _should_trust_firestore_coords(
+        item_with_exif_time, by_path["trips/t/media/quotes/delayed.jpg"], tz_offset_hours=9
+    ) is False
+    # Real-time device upload (10m gap) MUST trust device coordinates (even on UTC host)
+    assert _should_trust_firestore_coords(
+        item_with_exif_time, by_path["trips/t/media/quotes/realtime.jpg"], tz_offset_hours=9
+    ) is True
+    # Mission spot coordinates MUST still be trusted even when uploaded hours later
+    assert _should_trust_firestore_coords(
+        item_with_exif_time, by_path["trips/t/media/missions/spot.jpg"], tz_offset_hours=9
+    ) is True
+
+
+def test_firebase_media_source_drops_hotel_gps_and_infers_spot_by_capture_time(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from PIL import Image
+    from auto_video_editor.stages.firebase_source import FirebaseMediaSource
+
+    jst = timezone(timedelta(hours=9))
+    hotel_upload_ms = int(datetime(2026, 12, 18, 23, 15, 0, tzinfo=jst).timestamp() * 1000)
+
+    def _make_jpg_bytes(dt_str: str) -> bytes:
+        p = tmp_path / f"src_{dt_str.replace(':', '').replace(' ', '_')}.jpg"
+        img = Image.new("RGB", (120, 160), (40, 80, 120))
+        exif = img.getexif()
+        exif[306] = dt_str
+        img.save(p, format="JPEG", exif=exif)
+        return p.read_bytes()
+
+    bytes_map = {
+        "trips/t1/media/quotes/kotohira_delayed.jpg": _make_jpg_bytes("2026:12:18 13:20:00"),
+        "trips/t1/media/quotes/night_unrelated.jpg": _make_jpg_bytes("2026:12:18 19:00:00"),
+        "trips/t1/media/missions/kotohira_mission.jpg": _make_jpg_bytes("2026:12:18 13:15:00"),
+    }
+
+    class FakeSnap:
+        def __init__(self, doc_id, data):
+            self.id = doc_id
+            self._data = data
+
+        def to_dict(self):
+            return dict(self._data)
+
+    quotes_snaps = [
+        FakeSnap(
+            "q1",
+            {
+                "date": "2026-12-18",
+                "speaker": "寶包",
+                "lat": 34.346573,
+                "lng": 134.047588,
+                "coordSource": "device",
+                "createdAtMs": hotel_upload_ms,
+                "media": [
+                    {"storagePath": "trips/t1/media/quotes/kotohira_delayed.jpg"},
+                    {"storagePath": "trips/t1/media/quotes/night_unrelated.jpg"},
+                ],
+            },
+        )
+    ]
+    missions_snaps = [
+        FakeSnap(
+            "m1",
+            {
+                "dateKey": "2026-12-18",
+                "spotName": "金刀比羅宮",
+                "submissions": [
+                    {
+                        "member": "寶包",
+                        "storagePath": "trips/t1/media/missions/kotohira_mission.jpg",
+                        "lat": 34.183988,
+                        "lng": 133.809390,
+                        "coordSource": "mission_spot",
+                        "createdAtMs": hotel_upload_ms,
+                    }
+                ],
+            },
+        )
+    ]
+
+    def _col(name):
+        c = MagicMock()
+        if name == "quotes":
+            c.stream.return_value = quotes_snaps
+        elif name == "missions":
+            c.stream.return_value = missions_snaps
+        else:
+            c.stream.return_value = []
+        return c
+
+    trip_doc = MagicMock()
+    trip_doc.collection.side_effect = _col
+    db = MagicMock()
+    db.collection.return_value.document.return_value = trip_doc
+
+    class FakeBlob:
+        def __init__(self, sp):
+            self._sp = sp
+
+        def download_to_filename(self, dest):
+            Path(dest).write_bytes(bytes_map[self._sp])
+
+    bucket = MagicMock()
+    bucket.blob.side_effect = lambda sp: FakeBlob(sp)
+    storage_client = MagicMock()
+    storage_client.bucket.return_value = bucket
+
+    src = FirebaseMediaSource(
+        trip_id="t1",
+        target_dates=["2026-12-18"],
+        bucket_name="b",
+        firestore_client=db,
+        storage_client=storage_client,
+        tz_offset_hours=9.0,
+    )
+    items = src.load_media(tmp_path / "work")
+    by_sp = {m.storage_path: m for m in items}
+
+    # Mission photo keeps mission_spot coordinates
+    m_item = by_sp["trips/t1/media/missions/kotohira_mission.jpg"]
+    assert m_item.lat == 34.183988 and m_item.lng == 133.809390
+
+    # Delayed quote photo taken 5m after mission photo drops hotel GPS & infers 金刀比羅宮
+    q_kotohira = by_sp["trips/t1/media/quotes/kotohira_delayed.jpg"]
+    assert q_kotohira.lat == 34.183988 and q_kotohira.lng == 133.809390
+    assert q_kotohira.spot_name == "金刀比羅宮"
+    assert q_kotohira.coord_source == "time_inferred"
+
+    # Delayed quote photo taken at 19:00 (no nearby anchor) drops hotel GPS and stays None (no false hotel label)
+    q_night = by_sp["trips/t1/media/quotes/night_unrelated.jpg"]
+    assert q_night.lat is None and q_night.lng is None

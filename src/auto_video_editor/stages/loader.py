@@ -31,8 +31,8 @@ class MediaSource(ABC):
         raise NotImplementedError
 
 
-def _parse_exif_datetime(img: Image.Image, fallback_path: Path) -> datetime:
-    """Extract EXIF DateTimeOriginal (Exif Sub-IFD 0x8769) or fall back to file mtime."""
+def _extract_exif_datetime(img: Image.Image) -> Optional[datetime]:
+    """Extract EXIF DateTimeOriginal (Exif Sub-IFD 0x8769) or DateTime; return None if absent."""
     try:
         exif = img.getexif()
         if exif:
@@ -54,6 +54,14 @@ def _parse_exif_datetime(img: Image.Image, fallback_path: Path) -> datetime:
                     return datetime.strptime(cleaned, "%Y:%m:%d %H:%M:%S")
     except Exception:
         pass
+    return None
+
+
+def _parse_exif_datetime(img: Image.Image, fallback_path: Path) -> datetime:
+    """Extract EXIF DateTimeOriginal (Exif Sub-IFD 0x8769) or fall back to file mtime."""
+    exif_dt = _extract_exif_datetime(img)
+    if exif_dt is not None:
+        return exif_dt
     return datetime.fromtimestamp(fallback_path.stat().st_mtime)
 
 
@@ -181,7 +189,8 @@ class LocalFolderSource(MediaSource):
             if ext in IMAGE_EXTENSIONS:
                 try:
                     with Image.open(file_path) as raw_img:
-                        captured_at = _parse_exif_datetime(raw_img, file_path)
+                        exif_dt = _extract_exif_datetime(raw_img)
+                        captured_at = exif_dt if exif_dt is not None else datetime.fromtimestamp(file_path.stat().st_mtime)
                         coords = _parse_exif_gps(raw_img)
                         oriented = ImageOps.exif_transpose(raw_img)
                         width, height = oriented.size
@@ -201,6 +210,9 @@ class LocalFolderSource(MediaSource):
                                 thumbnail_path=thumb_path,
                                 lat=coords[0] if coords else None,
                                 lng=coords[1] if coords else None,
+                                has_exif_gps=coords is not None,
+                                has_exif_captured_at=exif_dt is not None,
+                                coord_source="exif" if coords is not None else "",
                             )
                         )
                 except Exception:
