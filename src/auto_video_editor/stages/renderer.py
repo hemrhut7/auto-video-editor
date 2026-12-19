@@ -1111,7 +1111,7 @@ def _prepare_bgm_audio(
         start_pt = max(0.0, min(audio_plan.bgm_start_sec, raw_audio.duration - total_duration))
         trimmed = raw_audio.subclipped(start_pt, start_pt + total_duration)
     audio_clip = trimmed.with_effects(
-        [AudioFadeIn(min(0.6, total_duration * 0.1)), AudioFadeOut(min(1.5, total_duration * 0.2))]
+        [AudioFadeIn(min(0.6, total_duration * 0.1)), AudioFadeOut(min(3.0, total_duration * 0.35))]
     )
     cleanup_clips.append(audio_clip)
     return audio_clip
@@ -1154,6 +1154,259 @@ def _apply_bgm_ducking(bgm_clip, duck_intervals: list[tuple[float, float]], duck
     return bgm_clip.transform(_duck_transform)
 
 
+def _ease_in_out_cubic(p: float) -> float:
+    p = max(0.0, min(1.0, float(p)))
+    if p < 0.5:
+        return 4.0 * p * p * p
+    return 1.0 - ((-2.0 * p + 2.0) ** 3) / 2.0
+
+
+def _build_photo_wall_canvas(
+    center_image: Image.Image,
+    wall_image_paths: list[Path],
+    *,
+    tile_w: int = 360,
+    tile_h: int = 640,
+    cols: int = 5,
+    rows: int = 5,
+    gap_px: int = 8,
+    bg_color: tuple[int, int, int] = (14, 16, 22),
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """
+    Assemble a cols x rows photo-wall mosaic placing center_image at the exact center
+    and filling concentric outer rings with all inspected (including unselected) photos.
+    Returns (canvas_rgb_image, center_box).
+    """
+    cols = max(3, int(cols) | 1)  # odd count so center tile is exact
+    rows = max(3, int(rows) | 1)
+    canvas_w = cols * tile_w + (cols - 1) * gap_px
+    canvas_h = rows * tile_h + (rows - 1) * gap_px
+    canvas = Image.new("RGB", (canvas_w, canvas_h), bg_color)
+
+    center_c = cols // 2
+    center_r = rows // 2
+    cx0 = center_c * (tile_w + gap_px)
+    cy0 = center_r * (tile_h + gap_px)
+    center_box = (cx0, cy0, cx0 + tile_w, cy0 + tile_h)
+
+    center_fitted = ImageOps.fit(
+        center_image.convert("RGB"),
+        (tile_w, tile_h),
+        method=Image.Resampling.LANCZOS,
+    )
+    canvas.paste(center_fitted, (cx0, cy0))
+
+    loaded_tiles: list[Image.Image] = []
+    for p in wall_image_paths:
+        try:
+            with Image.open(p) as raw:
+                im = ImageOps.exif_transpose(raw).convert("RGB")
+                loaded_tiles.append(ImageOps.fit(im, (tile_w, tile_h), method=Image.Resampling.LANCZOS))
+        except Exception:
+            continue
+        if len(loaded_tiles) >= cols * rows - 1:
+            break
+
+    if not loaded_tiles:
+        loaded_tiles = [center_fitted]
+
+    # Order outer cells in concentric rings radiating outward from center
+    outer_cells: list[tuple[int, int]] = [
+        (r, c)
+        for r in range(rows)
+        for c in range(cols)
+        if not (r == center_r and c == center_c)
+    ]
+    outer_cells.sort(
+        key=lambda rc: (
+            max(abs(rc[0] - center_r), abs(rc[1] - center_c)),
+            abs(rc[0] - center_r) + abs(rc[1] - center_c),
+            rc[0],
+            rc[1],
+        )
+    )
+
+    placed_idx: dict[tuple[int, int], int] = {}
+    cursor = 0
+    n_tiles = len(loaded_tiles)
+    for r, c in outer_cells:
+        pick = cursor % n_tiles
+        if n_tiles >= 3:
+            neighbor_picks = {
+                placed_idx.get((r - 1, c)),
+                placed_idx.get((r + 1, c)),
+                placed_idx.get((r, c - 1)),
+                placed_idx.get((r, c + 1)),
+            }
+            for _ in range(n_tiles):
+                if pick not in neighbor_picks:
+                    break
+                pick = (pick + 1) % n_tiles
+        placed_idx[(r, c)] = pick
+        cursor += 1
+        x0 = c * (tile_w + gap_px)
+        y0 = r * (tile_h + gap_px)
+        canvas.paste(loaded_tiles[pick], (x0, y0))
+
+    return canvas, center_box
+
+
+def _compute_photo_wall_state(
+    t: float,
+    duration: float,
+    canvas_w: int,
+    canvas_h: int,
+    center_box: tuple[int, int, int, int],
+    *,
+    zoom_start: float = 0.2,
+    zoom_duration: float = 2.2,
+    dim_tail_sec: float = 1.8,
+) -> dict:
+    """Compute viewport crop box, dim factor, and centered BGM credit alpha at time t."""
+    dur = max(0.5, float(duration))
+    t_clamped = max(0.0, min(dur, float(t)))
+    cx0, cy0, cx1, cy1 = [float(v) for v in center_box]
+
+    if t_clamped <= zoom_start:
+        frac = 0.0
+    elif t_clamped < zoom_start + zoom_duration:
+        p_zoom = _ease_in_out_cubic((t_clamped - zoom_start) / max(0.1, zoom_duration))
+        frac = 0.94 * p_zoom
+    else:
+        hold_len = max(0.1, dur - (zoom_start + zoom_duration))
+        p_drift = max(0.0, min(1.0, (t_clamped - (zoom_start + zoom_duration)) / hold_len))
+        frac = 0.94 + 0.06 * p_drift
+
+    x0 = cx0 * (1.0 - frac)
+    y0 = cy0 * (1.0 - frac)
+    x1 = cx1 + (float(canvas_w) - cx1) * frac
+    y1 = cy1 + (float(canvas_h) - cy1) * frac
+
+    dim_start = max(0.0, dur - dim_tail_sec)
+    if t_clamped <= dim_start:
+        darken = 1.0
+        bgm_alpha = 0.0
+    else:
+        p_dim = _ease_in_out_cubic((t_clamped - dim_start) / max(0.2, min(0.9, dim_tail_sec * 0.6)))
+        darken = 1.0 - 0.40 * p_dim  # smoothly dim down to 0.60
+        bgm_alpha = _ease_in_out_cubic((t_clamped - dim_start) / max(0.2, min(0.65, dim_tail_sec * 0.45)))
+
+    return {
+        "box": (x0, y0, x1, y1),
+        "frac": frac,
+        "darken": darken,
+        "bgm_alpha": bgm_alpha,
+    }
+
+
+def _make_centered_bgm_badge_rgba(
+    music_credit: str,
+    target_w: int,
+    target_h: int,
+    font_path: Optional[Path],
+) -> Optional[np.ndarray]:
+    """Render subtle small centered BGM credit text layer (no title, no Captured By)."""
+    text = str(music_credit or "").strip()
+    if not text:
+        return None
+    img = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font = _load_font(font_path, max(20, int(round(target_w * 0.025))))
+    max_w = target_w - 140
+    lines = _wrap_text_lines(draw, text, font, max_w, max_lines=2)
+    if not lines:
+        return None
+
+    line_h = int(round(font.size * 1.45)) if hasattr(font, "size") else 36
+    total_h = len(lines) * line_h
+    pad_x, pad_y = 32, 16
+    widths = [draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0] for ln in lines]
+    box_w = min(target_w - 96, max(widths) + pad_x * 2)
+    box_h = total_h + pad_y * 2
+    bx0 = (target_w - box_w) // 2
+    by0 = (target_h - box_h) // 2
+
+    draw.rounded_rectangle(
+        [(bx0, by0), (bx0 + box_w, by0 + box_h)],
+        radius=18,
+        fill=(10, 12, 18, 150),
+        outline=(255, 255, 255, 55),
+        width=1,
+    )
+    y = by0 + pad_y
+    for ln, lw in zip(lines, widths):
+        draw.text(((target_w - lw) // 2, y), ln, font=font, fill=(240, 244, 250, 235))
+        y += line_h
+    return np.asarray(img, dtype=np.uint8)
+
+
+def _make_photo_wall_outro_clip(
+    center_frame_rgb: np.ndarray,
+    wall_image_paths: list[Path],
+    *,
+    music_credit: str = "",
+    target_w: int = 1080,
+    target_h: int = 1920,
+    font_path: Optional[Path] = None,
+    duration: float = 4.0,
+    palette: Optional[dict] = None,
+) -> VideoClip:
+    """Render a 4.0s cinematic zoom-out outro revealing all checked photos in a unified wall."""
+    pal = palette or _resolve_theme_palette()
+    tile_w = max(240, int(round(target_w * 0.45)))
+    tile_h = max(420, int(round(target_h * 0.45)))
+    gap_px = max(4, int(round(target_w * 0.008)))
+
+    center_pil = Image.fromarray(center_frame_rgb.astype(np.uint8)).convert("RGB")
+    if center_pil.size != (target_w, target_h):
+        center_pil = ImageOps.fit(center_pil, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    crisp_center_arr = np.asarray(center_pil, dtype=np.uint8)
+
+    canvas, center_box = _build_photo_wall_canvas(
+        center_image=center_pil,
+        wall_image_paths=wall_image_paths,
+        tile_w=tile_w,
+        tile_h=tile_h,
+        cols=5,
+        rows=5,
+        gap_px=gap_px,
+        bg_color=pal["deep_bg"],
+    )
+    bgm_rgba = _make_centered_bgm_badge_rgba(music_credit, target_w, target_h, font_path)
+    bgm_rgb = bgm_rgba[:, :, :3].astype(np.float32) if bgm_rgba is not None else None
+    bgm_a_base = (bgm_rgba[:, :, 3:4].astype(np.float32) / 255.0) if bgm_rgba is not None else None
+
+    def make_frame(t: float) -> np.ndarray:
+        st = _compute_photo_wall_state(
+            t,
+            duration,
+            canvas.width,
+            canvas.height,
+            center_box,
+            zoom_start=0.2,
+            zoom_duration=2.2,
+            dim_tail_sec=1.8,
+        )
+        if st["frac"] <= 0.0005:
+            frame = crisp_center_arr.astype(np.float32)
+        else:
+            x0, y0, x1, y1 = st["box"]
+            crop = canvas.crop((x0, y0, x1, y1))
+            resized = crop.resize((target_w, target_h), Image.Resampling.BILINEAR)
+            frame = np.asarray(resized, dtype=np.float32)
+
+        if st["darken"] < 0.999:
+            frame = frame * float(st["darken"])
+
+        if bgm_rgb is not None and bgm_a_base is not None and st["bgm_alpha"] > 0.001:
+            alpha = bgm_a_base * float(st["bgm_alpha"])
+            frame = frame * (1.0 - alpha) + bgm_rgb * alpha
+
+        return np.clip(frame, 0, 255).astype(np.uint8)
+
+    return VideoClip(make_frame, duration=duration)
+
+
 def render_highlight_video(
     edl: EditDecisionList,
     media_map: dict[str, MediaItem],
@@ -1170,6 +1423,8 @@ def render_highlight_video(
     handdrawn_map_bounds: Optional[dict[str, float]] = None,
     map_tile_source: str = "osm",
     map_tile_cache_dir: Optional[Path] = None,
+    outro_wall_items: Optional[list[MediaItem]] = None,
+    outro_wall_duration_sec: float = 4.0,
 ) -> float:
     """Stage 5: Render the final 1080x1920 highlight video with trip theme colors, story cards, map transitions, award badges, and ducked BGM."""
     palette = _resolve_theme_palette(theme_primary_color, theme_bg_color)
@@ -1268,6 +1523,40 @@ def render_highlight_video(
         if not video_clips:
             raise ValueError("No valid clips available to render highlight video.")
 
+        music_credit = audio_plan.music_credit if audio_plan else ""
+        base_duration = sum(float(getattr(vc, "duration", 0.0) or 0.0) for vc in video_clips)
+        used_photo_wall_outro = False
+        if outro_wall_duration_sec > 0 and base_duration >= 10.0:
+            candidate_wall = outro_wall_items if outro_wall_items is not None else list(media_map.values())
+            wall_paths: list[Path] = []
+            seen_wp: set[str] = set()
+            for wm in candidate_wall:
+                p = wm.thumbnail_path or wm.file_path
+                if p and Path(p).is_file():
+                    key = str(Path(p).resolve())
+                    if key not in seen_wp:
+                        seen_wp.add(key)
+                        wall_paths.append(Path(p))
+            try:
+                last_clip = video_clips[-1]
+                last_t = max(0.0, float(last_clip.duration or 0.1) - (1.0 / max(fps, 1)))
+                last_frame_rgb = last_clip.get_frame(last_t)
+                outro_wall_clip = _make_photo_wall_outro_clip(
+                    center_frame_rgb=last_frame_rgb,
+                    wall_image_paths=wall_paths,
+                    music_credit=music_credit,
+                    target_w=target_w,
+                    target_h=target_h,
+                    font_path=font_path,
+                    duration=float(outro_wall_duration_sec),
+                    palette=palette,
+                )
+                video_clips.append(outro_wall_clip)
+                cleanup_clips.append(outro_wall_clip)
+                used_photo_wall_outro = True
+            except Exception as exc:
+                print(f"[renderer] photo-wall outro skipped: {exc}")
+
         base_video = concatenate_videoclips(video_clips, method="compose")
         cleanup_clips.append(base_video)
         total_duration = float(base_video.duration)
@@ -1289,8 +1578,7 @@ def render_highlight_video(
         layers.extend(landmark_overlays)
         layers.extend(caption_overlays)
 
-        music_credit = audio_plan.music_credit if audio_plan else ""
-        if total_duration >= 2.0 and music_credit:
+        if not used_photo_wall_outro and total_duration >= 2.0 and music_credit:
             outro_dur = min(2.4, total_duration * 0.3)
             outro_clip = _make_outro_overlay(
                 [],
@@ -1305,7 +1593,7 @@ def render_highlight_video(
             cleanup_clips.append(outro_clip)
 
         final_video = CompositeVideoClip(layers, size=(target_w, target_h)).with_duration(total_duration)
-        final_video = final_video.with_effects([FadeOut(min(0.8, total_duration * 0.15))])
+        final_video = final_video.with_effects([FadeOut(min(1.0, total_duration * 0.2))])
         cleanup_clips.append(final_video)
 
         audio_clip = None

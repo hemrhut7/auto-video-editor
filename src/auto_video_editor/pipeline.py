@@ -10,7 +10,7 @@ from typing import Optional
 
 from .config import PipelineConfig
 from .duration import plan_duration, plan_dynamic_duration, resolve_auto_duration
-from .models import AudioPlan, MapTransition, MenuHighlightEntry, MusicTrack, PipelineReport
+from .models import AudioPlan, MapTransition, MediaItem, MenuHighlightEntry, MusicTrack, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
 from .stages.decision_curator import DecisionCurator
 from .stages.director import (
@@ -162,6 +162,35 @@ def _build_map_transitions(
     return candidates
 
 
+def _select_outro_wall_items(
+    deduped: list[MediaItem],
+    junk_items: list[MediaItem],
+    selected_ids: set[str],
+    last_media_id: Optional[str] = None,
+) -> list[MediaItem]:
+    """
+    Build photo-wall outro candidates from all deduplicated non-junk media
+    (including unselected photos!), prioritizing unselected gems first so they
+    reveal immediately around the final clip during zoom-out.
+    """
+    junk_ids = {m.media_id for m in (junk_items or [])}
+    unselected: list[MediaItem] = []
+    selected_others: list[MediaItem] = []
+    for item in deduped or []:
+        if item.media_id in junk_ids:
+            continue
+        if last_media_id and item.media_id == last_media_id:
+            continue
+        img_candidate = item.thumbnail_path or item.file_path
+        if not img_candidate or not Path(img_candidate).is_file():
+            continue
+        if item.media_id in selected_ids:
+            selected_others.append(item)
+        else:
+            unselected.append(item)
+    return unselected + selected_others
+
+
 def _load_menus_file(menus_path: Optional[Path]) -> list[MenuHighlightEntry]:
     if not menus_path or not menus_path.is_file():
         return []
@@ -292,6 +321,7 @@ def run_pipeline(
 
         # Stage 2c: gemini-decision-1 per-photo curation, junk elimination & ratio recommendation
         decision_used = False
+        junk_items: list[MediaItem] = []
         junk_filtered_count = 0
         recommended_scenic_ratio: Optional[float] = None
         curator: Optional[DecisionCurator] = decision_curator
@@ -457,6 +487,15 @@ def run_pipeline(
         edl_path = config.output_dir / f"edl_{timestamp}.json"
         report_path = config.output_dir / f"report_{timestamp}.json"
 
+        selected_ids = {c.media_id for c in edl.clips}
+        last_media_id = edl.clips[-1].media_id if edl.clips else None
+        outro_wall_items = _select_outro_wall_items(
+            deduped=deduped,
+            junk_items=junk_items,
+            selected_ids=selected_ids,
+            last_media_id=last_media_id,
+        )
+
         actual_duration = render_highlight_video(
             edl=edl,
             media_map=media_map,
@@ -473,6 +512,7 @@ def run_pipeline(
             handdrawn_map_bounds=config.handdrawn_map_bounds,
             map_tile_source=config.map_tile_source,
             map_tile_cache_dir=config.workspace_tmp_dir / "map_tiles",
+            outro_wall_items=outro_wall_items,
         )
 
         edl_path.write_text(edl.model_dump_json(indent=2), encoding="utf-8")
