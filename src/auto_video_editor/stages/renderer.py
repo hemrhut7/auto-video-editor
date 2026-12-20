@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import io
+import json
 import math
+import shutil
+import subprocess
+import tempfile
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -215,6 +219,229 @@ def _build_ken_burns_photo_clip(
     return VideoClip(make_portrait_frame, duration=dur)
 
 
+def _parse_ffprobe_display_dimensions(probe_data: dict) -> Optional[tuple[int, int]]:
+    """Compute true display (width, height) from ffprobe stream JSON, accounting for rotation and SAR."""
+    streams = probe_data.get("streams") if isinstance(probe_data, dict) else None
+    if not isinstance(streams, list) or not streams:
+        return None
+    st = streams[0]
+    if not isinstance(st, dict):
+        return None
+    try:
+        w = int(st.get("width") or 0)
+        h = int(st.get("height") or 0)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+
+    sar_raw = str(st.get("sample_aspect_ratio") or "").strip()
+    if ":" in sar_raw:
+        parts = sar_raw.split(":", 1)
+        try:
+            sar_num = float(parts[0])
+            sar_den = float(parts[1])
+            if sar_num > 0 and sar_den > 0:
+                w = max(1, int(round(w * sar_num / sar_den)))
+        except ValueError:
+            pass
+
+    rot_deg = 0
+    tags = st.get("tags") if isinstance(st.get("tags"), dict) else {}
+    if tags.get("rotate") is not None:
+        try:
+            rot_deg = int(round(float(tags["rotate"])))
+        except (TypeError, ValueError):
+            rot_deg = 0
+    else:
+        for sd in st.get("side_data_list") or []:
+            if isinstance(sd, dict) and sd.get("rotation") is not None:
+                try:
+                    rot_deg = int(round(float(sd["rotation"])))
+                    break
+                except (TypeError, ValueError):
+                    continue
+
+    if abs(rot_deg) % 180 == 90:
+        w, h = h, w
+    return w, h
+
+
+def _probe_video_display_dimensions(video_path: Path) -> Optional[tuple[int, int]]:
+    """Run ffprobe to inspect display width/height including rotation metadata and SAR."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,sample_aspect_ratio:stream_tags=rotate:side_data=rotation",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        return _parse_ffprobe_display_dimensions(json.loads(proc.stdout))
+    except Exception:
+        return None
+
+
+def _build_ffmpeg_video_filter(is_landscape: bool, target_w: int, target_h: int) -> str:
+    """Build aspect-ratio-preserving ffmpeg filtergraph with setsar=1 for 1080x1920 vertical canvas."""
+    w = int(target_w)
+    h = int(target_h)
+    if is_landscape:
+        return (
+            f"split=2[fg][bg];"
+            f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+            f"boxblur=16:2,eq=brightness=-0.18,setsar=1[bg2];"
+            f"[fg]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fg2];"
+            f"[bg2][fg2]overlay=({w}-w)/2:({h}-h)/2,setsar=1"
+        )
+    return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
+
+
+def _resolve_ffmpeg_bin() -> Optional[str]:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _normalize_video_subclip_with_ffmpeg(
+    src_path: Path,
+    start_sec: float,
+    duration_sec: float,
+    target_w: int,
+    target_h: int,
+    is_landscape: bool,
+) -> Optional[Path]:
+    """
+    Use ffmpeg (with native auto-rotation and setsar=1) to pre-frame the short subclip
+    into an exact target_w x target_h MP4 with rotate=0 so MoviePy never stretches rotated videos.
+    """
+    ffmpeg_bin = _resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return None
+    vf = _build_ffmpeg_video_filter(is_landscape=is_landscape, target_w=target_w, target_h=target_h)
+    tmp_file = tempfile.NamedTemporaryFile(prefix="norm_vid_", suffix=".mp4", delete=False)
+    dst_path = Path(tmp_file.name)
+    tmp_file.close()
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{max(0.0, float(start_sec)):.3f}",
+                "-i",
+                str(src_path),
+                "-t",
+                f"{max(0.1, float(duration_sec)):.3f}",
+                "-vf",
+                vf,
+                "-metadata:s:v:0",
+                "rotate=0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(dst_path),
+            ],
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 1024:
+            return dst_path
+    except Exception:
+        pass
+    try:
+        dst_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def _frame_video_pil_preserving_aspect(
+    pil_img: Image.Image,
+    target_w: int,
+    target_h: int,
+    *,
+    is_landscape: Optional[bool] = None,
+) -> Image.Image:
+    """Aspect-ratio-preserving fallback framing using Pillow on the true decoded frame dimensions."""
+    src = pil_img.convert("RGB")
+    sw, sh = src.size
+    landscape = is_landscape if is_landscape is not None else ((sw / max(sh, 1)) > 1.15)
+    if not landscape:
+        return ImageOps.fit(src, (target_w, target_h), method=Image.Resampling.LANCZOS)
+
+    bg = ImageOps.fit(src, (target_w, target_h), method=Image.Resampling.BILINEAR)
+    bg = bg.filter(ImageFilter.GaussianBlur(radius=14))
+    bg = ImageEnhance.Brightness(bg).enhance(0.45)
+    fg = ImageOps.contain(src, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    ox = (target_w - fg.width) // 2
+    oy = (target_h - fg.height) // 2
+    bg.paste(fg, (ox, oy))
+    return bg
+
+
+class _TempFileCleaner:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def close(self) -> None:
+        try:
+            self._path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _extract_duckable_audio(sub, target_dur: float, cleanup_clips: list) -> Optional[object]:
+    if getattr(sub, "audio", None) is None:
+        return None
+    try:
+        a_dur = min(target_dur, float(sub.audio.duration or target_dur))
+        if a_dur > 0.05:
+            fade_d = min(0.15, a_dur * 0.25)
+            vid_audio = sub.audio.subclipped(0, a_dur).with_effects(
+                [MultiplyVolume(0.85), AudioFadeIn(fade_d), AudioFadeOut(fade_d)]
+            )
+            cleanup_clips.append(vid_audio)
+            return vid_audio
+    except Exception:
+        return None
+    return None
+
+
 def _build_video_subclip(
     item: MediaItem,
     edl_clip: EDLClip,
@@ -222,7 +449,44 @@ def _build_video_subclip(
     target_h: int,
     cleanup_clips: list,
 ) -> tuple[VideoClip, Optional[object]]:
-    """Trim and frame a video clip to 1080x1920, preserving optional original audio for ducking."""
+    """Trim and frame a video clip to 1080x1920 without aspect distortion (immune to rotation metadata)."""
+    probed = _probe_video_display_dimensions(item.file_path)
+    if probed is not None:
+        disp_w, disp_h = probed
+        is_landscape = (disp_w / max(disp_h, 1)) > 1.15
+    else:
+        is_landscape = item.is_landscape
+
+    item_dur = float(item.duration_sec or 0.0)
+    req_start = max(0.0, float(edl_clip.start_sec or 0.0))
+    if item_dur > 0.5:
+        req_start = min(req_start, max(0.0, item_dur - 0.5))
+    req_dur = max(0.1, float(edl_clip.duration_sec or 3.0))
+
+    norm_path = _normalize_video_subclip_with_ffmpeg(
+        src_path=item.file_path,
+        start_sec=req_start,
+        duration_sec=req_dur,
+        target_w=target_w,
+        target_h=target_h,
+        is_landscape=is_landscape,
+    )
+    if norm_path is not None:
+        # Register cleaner BEFORE VideoFileClip so reversed(cleanup_clips) closes clip before unlinking file
+        cleanup_clips.append(_TempFileCleaner(norm_path))
+        try:
+            norm_clip = VideoFileClip(str(norm_path), audio=True)
+        except Exception:
+            norm_clip = VideoFileClip(str(norm_path), audio=False)
+        cleanup_clips.append(norm_clip)
+        actual_dur = round(max(0.1, min(req_dur, float(norm_clip.duration or req_dur))), 3)
+        sub_norm = norm_clip.subclipped(0, actual_dur)
+        extracted_audio = _extract_duckable_audio(sub_norm, actual_dur, cleanup_clips)
+        clean_clip = sub_norm.without_audio().with_duration(actual_dur)
+        cleanup_clips.append(clean_clip)
+        return clean_clip, extracted_audio
+
+    # Fallback path when ffmpeg is unavailable: frame each decoded frame via Pillow using actual frame shape
     try:
         raw = VideoFileClip(str(item.file_path), audio=True)
     except Exception:
@@ -235,43 +499,20 @@ def _build_video_subclip(
         start = 0.0
         end = raw_dur
     sub = raw.subclipped(start, end)
-    extracted_audio = None
-    if getattr(sub, "audio", None) is not None:
-        try:
-            a_dur = min(edl_clip.duration_sec, float(sub.audio.duration or edl_clip.duration_sec))
-            if a_dur > 0.05:
-                fade_d = min(0.15, a_dur * 0.25)
-                vid_audio = sub.audio.subclipped(0, a_dur).with_effects(
-                    [MultiplyVolume(0.85), AudioFadeIn(fade_d), AudioFadeOut(fade_d)]
-                )
-                cleanup_clips.append(vid_audio)
-                extracted_audio = vid_audio
-        except Exception:
-            extracted_audio = None
+    extracted_audio = _extract_duckable_audio(sub, edl_clip.duration_sec, cleanup_clips)
     sub = sub.without_audio()
     actual_dur = round(max(0.1, float(sub.duration or edl_clip.duration_sec)), 3)
     sub = sub.with_duration(actual_dur)
 
-    if item.is_landscape:
-        scale = (target_w * 0.96) / max(sub.w, 1)
-        resized = sub.resized(scale)
-        comp = CompositeVideoClip(
-            [resized.with_position("center")],
-            size=(target_w, target_h),
-            bg_color=(14, 14, 18),
-        ).with_duration(actual_dur)
-        cleanup_clips.append(comp)
-        return comp, extracted_audio
+    def make_safe_frame(t: float) -> np.ndarray:
+        frame = sub.get_frame(min(max(0.0, float(t)), max(0.0, actual_dur - 0.001)))
+        pil_in = Image.fromarray(frame.astype(np.uint8))
+        framed = _frame_video_pil_preserving_aspect(pil_in, target_w, target_h)
+        return np.asarray(framed, dtype=np.uint8)
 
-    scale = max(target_w / max(sub.w, 1), target_h / max(sub.h, 1))
-    resized = sub.resized(scale)
-    x1 = max(0, (resized.w - target_w) // 2)
-    y1 = max(0, (resized.h - target_h) // 2)
-    cropped = resized.cropped(x1=x1, y1=y1, width=target_w, height=target_h).with_duration(
-        actual_dur
-    )
-    cleanup_clips.append(cropped)
-    return cropped, extracted_audio
+    safe_clip = VideoClip(make_safe_frame, duration=actual_dur)
+    cleanup_clips.append(safe_clip)
+    return safe_clip, extracted_audio
 
 
 def _wrap_text_lines(
