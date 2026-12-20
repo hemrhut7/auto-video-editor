@@ -88,6 +88,9 @@ class PipelineConfig:
     menus_file: Optional[Path] = None
     spots_file: Optional[Path] = None
     trip_story_summary: str = ""
+    outro_style: str = ""
+    used_outro_styles: list[str] = field(default_factory=list)
+    outro_route_points: list[dict] = field(default_factory=list)
     past_titles: list[str] = field(default_factory=list)
     theme_primary_color: str = ""
     theme_bg_color: str = ""

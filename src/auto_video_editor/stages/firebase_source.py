@@ -302,6 +302,40 @@ def _collect_trip_highlight_inputs(
     return media_entries, quotes_out, menus_out
 
 
+def extract_route_points_for_dates(
+    daily_itinerary: Optional[dict[str, Any]],
+    covered_dates: list[str],
+) -> list[dict[str, Any]]:
+    """Extract ordered main itinerary routePoints (name, lat, lng) for the target dates."""
+    if not isinstance(daily_itinerary, dict) or not covered_dates:
+        return []
+    pts: list[dict[str, Any]] = []
+    for dk in sorted(set(str(d).strip() for d in covered_dates if str(d).strip())):
+        day_info = daily_itinerary.get(dk)
+        if not isinstance(day_info, dict):
+            continue
+        for rp in day_info.get("routePoints") or []:
+            if not isinstance(rp, dict):
+                continue
+            try:
+                lat = float(rp.get("lat"))
+                lng = float(rp.get("lng"))
+            except (TypeError, ValueError):
+                continue
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0) or (lat == 0.0 and lng == 0.0):
+                continue
+            if pts and abs(pts[-1]["lat"] - lat) < 0.0001 and abs(pts[-1]["lng"] - lng) < 0.0001:
+                continue
+            pts.append(
+                {
+                    "name": str(rp.get("name") or "").strip()[:24],
+                    "lat": lat,
+                    "lng": lng,
+                }
+            )
+    return pts
+
+
 def load_trip_visual_config(
     db: Any,
     storage_client: Any,
@@ -309,13 +343,14 @@ def load_trip_visual_config(
     trip_id: str,
     temp_dir: Path,
 ) -> dict[str, Any]:
-    """Load trip themeColors and optional handdrawnMap from /trips/{tripId}.serverConfig."""
+    """Load trip themeColors, optional handdrawnMap, tzOffsetHours, and dailyItinerary from /trips/{tripId}.serverConfig."""
     out: dict[str, Any] = {
         "theme_primary_color": "",
         "theme_bg_color": "",
         "handdrawn_map_path": None,
         "handdrawn_map_bounds": None,
         "tz_offset_hours": 9.0,
+        "daily_itinerary": {},
     }
     try:
         snap = db.collection("trips").document(trip_id).get()
@@ -324,6 +359,8 @@ def load_trip_visual_config(
         srv = (snap.to_dict() or {}).get("serverConfig") or {}
         if not isinstance(srv, dict):
             return out
+        if isinstance(srv.get("dailyItinerary"), dict):
+            out["daily_itinerary"] = srv["dailyItinerary"]
         try:
             if srv.get("tzOffsetHours") is not None:
                 out["tz_offset_hours"] = float(srv["tzOffsetHours"])
@@ -398,6 +435,7 @@ def load_highlight_state(db: Any, trip_id: str, exclude_date_key: str = "") -> d
         "consumedMenuIds": [str(x) for x in (data.get("consumedMenuIds") or []) if x],
         "tripStorySummary": str(data.get("tripStorySummary") or "").strip()[:MAX_TRIP_STORY_SUMMARY_CHARS],
         "pastTitles": [str(x).strip() for x in (data.get("pastTitles") or []) if str(x).strip()][-MAX_PAST_TITLES:],
+        "usedOutroStyles": [str(x).strip() for x in (data.get("usedOutroStyles") or []) if str(x).strip()][-20:],
         "lastReadyAtMs": int(data.get("lastReadyAtMs") or 0),
     }
 
@@ -614,6 +652,7 @@ def publish_highlight_result(
         "bgmCredit": report.music_credit,
         "featuredLandmarks": report.featured_landmarks,
         "directorModelUsed": report.director_model_used,
+        "outroStyleUsed": report.outro_style_used,
         "usedStoragePaths": list(report.selected_storage_paths or []),
         "scannedStoragePaths": list(scanned_storage_paths or []),
         "updatedAtMs": now_ms,
@@ -638,6 +677,9 @@ def publish_highlight_result(
         past_titles = list(prev_state["pastTitles"])
         if final_title and (not past_titles or past_titles[-1] != final_title):
             past_titles.append(final_title)
+        used_outro_styles = list(prev_state.get("usedOutroStyles") or [])
+        if report.outro_style_used:
+            used_outro_styles.append(str(report.outro_style_used).strip())
         highlights_col.document(HIGHLIGHT_STATE_DOC_ID).set(
             {
                 "consumedStoragePaths": merged_paths,
@@ -645,6 +687,7 @@ def publish_highlight_result(
                 "consumedMenuIds": merged_menus,
                 "tripStorySummary": next_summary[:MAX_TRIP_STORY_SUMMARY_CHARS],
                 "pastTitles": past_titles[-MAX_PAST_TITLES:],
+                "usedOutroStyles": used_outro_styles[-20:],
                 "lastReadyAtMs": now_ms,
                 "updatedAtMs": now_ms,
             },

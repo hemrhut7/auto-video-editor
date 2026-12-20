@@ -1648,6 +1648,385 @@ def _make_photo_wall_outro_clip(
     return VideoClip(make_frame, duration=duration)
 
 
+OUTRO_STYLES: tuple[str, ...] = (
+    "photo_wall_zoom_out",
+    "filmstrip_roll",
+    "journey_map_recap",
+    "memory_rewind_flash",
+)
+
+
+def select_outro_style(
+    *,
+    requested_style: str = "",
+    used_styles: Optional[list[str]] = None,
+    has_map_route: bool = False,
+) -> str:
+    """
+    Pick one of the 4 outro styles:
+    - Respects explicit requested_style (falling back to photo_wall_zoom_out if journey_map_recap lacks route points).
+    - Otherwise rotates through eligible styles without repeating within each cycle or back-to-back.
+    """
+    eligible = [s for s in OUTRO_STYLES if s != "journey_map_recap" or has_map_route]
+    req = str(requested_style or "").strip().lower()
+    if req in OUTRO_STYLES:
+        if req == "journey_map_recap" and not has_map_route:
+            return "photo_wall_zoom_out"
+        return req
+
+    history = [str(s).strip().lower() for s in (used_styles or []) if str(s).strip().lower() in eligible]
+    n = len(eligible)
+    if not history:
+        return eligible[0]
+
+    rem = len(history) % n
+    current_cycle_used = set(history[-rem:]) if rem > 0 else set()
+    candidates = [s for s in eligible if s not in current_cycle_used]
+    if not candidates:
+        candidates = list(eligible)
+    last_used = history[-1]
+    if len(candidates) > 1 and candidates[0] == last_used:
+        candidates = [s for s in candidates if s != last_used]
+    return candidates[0]
+
+
+def _apply_tail_dim_and_bgm(
+    frame: np.ndarray,
+    t: float,
+    duration: float,
+    bgm_rgb: Optional[np.ndarray],
+    bgm_a_base: Optional[np.ndarray],
+    *,
+    dim_tail_sec: float = 1.8,
+) -> np.ndarray:
+    """Apply uniform final 1.8s gentle dimming and small centered BGM credit fade-in."""
+    dim_start = max(0.0, float(duration) - float(dim_tail_sec))
+    if t > dim_start:
+        p_dim = _ease_in_out_cubic((t - dim_start) / max(0.2, min(0.9, dim_tail_sec * 0.6)))
+        darken = 1.0 - 0.40 * p_dim
+        frame = frame * darken
+        if bgm_rgb is not None and bgm_a_base is not None:
+            bgm_alpha = _ease_in_out_cubic((t - dim_start) / max(0.2, min(0.65, dim_tail_sec * 0.45)))
+            if bgm_alpha > 0.001:
+                alpha = bgm_a_base * float(bgm_alpha)
+                frame = frame * (1.0 - alpha) + bgm_rgb * alpha
+    return np.clip(frame, 0, 255).astype(np.uint8)
+
+
+def _build_filmstrip_canvas(
+    center_image: Image.Image,
+    wall_image_paths: list[Path],
+    *,
+    frame_w: int = 540,
+    frame_h: int = 960,
+    max_frames: int = 6,
+    font_path: Optional[Path] = None,
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Build a horizontal 35mm filmstrip canvas with top/bottom sprocket holes; frame 0 is center_image."""
+    max_frames = max(3, int(max_frames))
+    frame0 = ImageOps.fit(center_image.convert("RGB"), (frame_w, frame_h), method=Image.Resampling.LANCZOS)
+    frames: list[Image.Image] = [frame0]
+    for p in wall_image_paths:
+        if len(frames) >= max_frames:
+            break
+        try:
+            with Image.open(p) as raw:
+                im = ImageOps.exif_transpose(raw).convert("RGB")
+                frames.append(ImageOps.fit(im, (frame_w, frame_h), method=Image.Resampling.LANCZOS))
+        except Exception:
+            continue
+    while len(frames) < max_frames:
+        frames.append(frames[len(frames) % max(1, len(frames))])
+
+    border_h = max(48, int(round(frame_h * 0.11)))
+    gap_x = max(14, int(round(frame_w * 0.045)))
+    pad_x = max(20, int(round(frame_w * 0.06)))
+    canvas_w = pad_x * 2 + len(frames) * frame_w + (len(frames) - 1) * gap_x
+    canvas_h = frame_h + border_h * 2
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (14, 14, 16))
+    draw = ImageDraw.Draw(canvas)
+
+    # Top and bottom 35mm sprocket holes
+    hole_w = max(14, int(round(frame_w * 0.055)))
+    hole_h = max(18, int(round(border_h * 0.42)))
+    hole_step = max(hole_w * 2, int(round(frame_w * 0.14)))
+    top_y = (border_h - hole_h) // 2
+    bot_y = canvas_h - border_h + (border_h - hole_h) // 2
+    for hx in range(pad_x // 2, canvas_w - hole_w, hole_step):
+        draw.rounded_rectangle([(hx, top_y), (hx + hole_w, top_y + hole_h)], radius=4, fill=(235, 232, 224))
+        draw.rounded_rectangle([(hx, bot_y), (hx + hole_w, bot_y + hole_h)], radius=4, fill=(235, 232, 224))
+
+    label_font = _load_font(font_path, max(14, int(round(border_h * 0.24))))
+    frame0_box = (pad_x, border_h, pad_x + frame_w, border_h + frame_h)
+    for idx, fim in enumerate(frames):
+        fx = pad_x + idx * (frame_w + gap_x)
+        canvas.paste(fim, (fx, border_h))
+        code = f"{idx + 1:02d}A"
+        draw.text((fx + 6, border_h + frame_h + 4), code, font=label_font, fill=(212, 168, 92))
+
+    return canvas, frame0_box
+
+
+def _make_filmstrip_roll_outro_clip(
+    center_frame_rgb: np.ndarray,
+    wall_image_paths: list[Path],
+    *,
+    music_credit: str = "",
+    target_w: int = 1080,
+    target_h: int = 1920,
+    font_path: Optional[Path] = None,
+    duration: float = 4.0,
+) -> VideoClip:
+    """Render a 4.0s 35mm filmstrip outro: zoom out from frame 0, roll horizontally across frames, dim + BGM."""
+    center_pil = Image.fromarray(center_frame_rgb.astype(np.uint8)).convert("RGB")
+    if center_pil.size != (target_w, target_h):
+        center_pil = ImageOps.fit(center_pil, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    crisp_center_arr = np.asarray(center_pil, dtype=np.uint8)
+
+    frame_w = max(270, int(round(target_w * 0.52)))
+    frame_h = max(480, int(round(target_h * 0.52)))
+    strip, f0_box = _build_filmstrip_canvas(
+        center_pil,
+        wall_image_paths,
+        frame_w=frame_w,
+        frame_h=frame_h,
+        max_frames=6,
+        font_path=font_path,
+    )
+    bgm_rgba = _make_centered_bgm_badge_rgba(music_credit, target_w, target_h, font_path)
+    bgm_rgb = bgm_rgba[:, :, :3].astype(np.float32) if bgm_rgba is not None else None
+    bgm_a_base = (bgm_rgba[:, :, 3:4].astype(np.float32) / 255.0) if bgm_rgba is not None else None
+
+    aspect = target_w / max(target_h, 1)
+    # Full filmstrip height view width matching 9:16 aspect
+    view_h_full = float(strip.height)
+    view_w_full = view_h_full * aspect
+    f0_x0, f0_y0, f0_x1, f0_y1 = [float(v) for v in f0_box]
+    f0_cx = (f0_x0 + f0_x1) / 2.0
+    max_cx = max(f0_cx, float(strip.width) - view_w_full / 2.0)
+
+    def make_frame(t: float) -> np.ndarray:
+        t_c = max(0.0, min(duration, float(t)))
+        if t_c <= 0.15:
+            frame = crisp_center_arr.astype(np.float32)
+        else:
+            p_zoom = _ease_in_out_cubic((t_c - 0.15) / 0.65)
+            cur_h = (f0_y1 - f0_y0) + (view_h_full - (f0_y1 - f0_y0)) * p_zoom
+            cur_w = cur_h * aspect
+            p_roll = _ease_in_out_cubic((t_c - 0.65) / max(0.5, duration - 1.25))
+            start_cx = max(cur_w / 2.0, f0_cx)
+            end_cx = max(start_cx, min(max_cx, float(strip.width) - cur_w / 2.0))
+            cx = start_cx + (end_cx - start_cx) * p_roll
+            cy = float(strip.height) / 2.0
+
+            x0 = max(0.0, min(float(strip.width) - cur_w, cx - cur_w / 2.0))
+            y0 = max(0.0, min(float(strip.height) - cur_h, cy - cur_h / 2.0))
+            crop = strip.crop((x0, y0, x0 + cur_w, y0 + cur_h))
+            frame = np.asarray(crop.resize((target_w, target_h), Image.Resampling.BILINEAR), dtype=np.float32)
+
+        return _apply_tail_dim_and_bgm(frame, t_c, duration, bgm_rgb, bgm_a_base)
+
+    return VideoClip(make_frame, duration=duration)
+
+
+def _make_journey_map_recap_outro_clip(
+    center_frame_rgb: np.ndarray,
+    route_points: list[dict],
+    *,
+    music_credit: str = "",
+    target_w: int = 1080,
+    target_h: int = 1920,
+    font_path: Optional[Path] = None,
+    duration: float = 4.0,
+    palette: Optional[dict] = None,
+    map_tile_cache_dir: Optional[Path] = None,
+) -> VideoClip:
+    """Render a 4.0s OSM full-day itinerary route recap with smooth zoom-in -> zoom-out and progressive path drawing."""
+    pal = palette or _resolve_theme_palette()
+    center_pil = Image.fromarray(center_frame_rgb.astype(np.uint8)).convert("RGB")
+    if center_pil.size != (target_w, target_h):
+        center_pil = ImageOps.fit(center_pil, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    crisp_center_arr = np.asarray(center_pil, dtype=np.float32)
+
+    pts_latlng = [(float(p["lat"]), float(p["lng"])) for p in route_points]
+    base_w = int(round(target_w * 1.32))
+    base_h = int(round(target_h * 1.32))
+    map_base, project = _render_map_canvas(
+        pts_latlng,
+        base_w,
+        base_h,
+        pal,
+        tile_source="osm",
+        cache_dir=map_tile_cache_dir,
+    )
+    proj_pts = [project(lat, lng) for lat, lng in pts_latlng]
+    names = [str(p.get("name") or "").strip()[:12] for p in route_points]
+    pin_font = _load_font(font_path, max(20, int(round(base_w * 0.022))))
+    bgm_rgba = _make_centered_bgm_badge_rgba(music_credit, target_w, target_h, font_path)
+    bgm_rgb = bgm_rgba[:, :, :3].astype(np.float32) if bgm_rgba is not None else None
+    bgm_a_base = (bgm_rgba[:, :, 3:4].astype(np.float32) / 255.0) if bgm_rgba is not None else None
+
+    # Compute overall bounding center for full zoom-out view
+    xs = [p[0] for p in proj_pts]
+    ys = [p[1] for p in proj_pts]
+    all_cx = (min(xs) + max(xs)) / 2.0
+    all_cy = (min(ys) + max(ys)) / 2.0
+    start_cx, start_cy = proj_pts[0]
+
+    n_segs = max(1, len(proj_pts) - 1)
+
+    def make_frame(t: float) -> np.ndarray:
+        t_c = max(0.0, min(duration, float(t)))
+        # Progressive route drawing from t=0.4s to t=2.4s
+        route_p = _ease_in_out_cubic((t_c - 0.4) / 2.0)
+        canvas = map_base.copy()
+        draw = ImageDraw.Draw(canvas, "RGBA")
+
+        total_f = route_p * n_segs
+        full_segs = int(math.floor(total_f))
+        part_f = total_f - full_segs
+
+        # Draw completed route segments + active partial segment
+        drawn_pts = list(proj_pts[: min(len(proj_pts), full_segs + 1)])
+        if full_segs < n_segs and part_f > 0.001:
+            ax, ay = proj_pts[full_segs]
+            bx, by = proj_pts[full_segs + 1]
+            drawn_pts.append((ax + (bx - ax) * part_f, ay + (by - ay) * part_f))
+
+        if len(drawn_pts) >= 2:
+            draw.line(drawn_pts, fill=(16, 22, 32, 165), width=14, joint="curve")
+            draw.line(drawn_pts, fill=pal["accent_rgba"], width=8, joint="curve")
+
+        # Draw lit stop markers & non-overlapping labels
+        reached_count = min(len(proj_pts), full_segs + 1 + (1 if route_p >= 0.99 else 0))
+        placed_boxes: list[tuple[int, int, int, int]] = []
+        for idx in range(reached_count):
+            px, py = proj_pts[idx]
+            r = 12 if idx in (0, len(proj_pts) - 1) else 9
+            draw.ellipse([(px - r - 3, py - r - 3), (px + r + 3, py + r + 3)], fill=(18, 22, 30, 220))
+            draw.ellipse([(px - r, py - r), (px + r, py + r)], fill=pal["accent_rgba"], outline=(255, 255, 255, 240), width=2)
+            lbl = names[idx]
+            if lbl:
+                tb = draw.textbbox((0, 0), lbl, font=pin_font)
+                tw, th = tb[2] - tb[0], tb[3] - tb[1]
+                bx0 = int(px - tw / 2 - 10)
+                by0 = int(py - r - th - 18)
+                bx1 = bx0 + tw + 20
+                by1 = by0 + th + 10
+                overlaps = any(
+                    not (bx1 < ob[0] or bx0 > ob[2] or by1 < ob[1] or by0 > ob[3])
+                    for ob in placed_boxes
+                )
+                if not overlaps:
+                    placed_boxes.append((bx0, by0, bx1, by1))
+                    draw.rounded_rectangle([(bx0, by0), (bx1, by1)], radius=10, fill=(14, 18, 26, 200))
+                    draw.text((bx0 + 10, by0 + 4), lbl, font=pin_font, fill=(255, 255, 255, 240))
+
+        # Smooth zoom-in (1.28x at start stop) -> zoom-out (1.0x full day overview)
+        z_p = _ease_in_out_cubic((t_c - 0.35) / 2.25)
+        zoom = 1.28 - 0.28 * z_p
+        cur_cx = start_cx + (all_cx - start_cx) * z_p
+        cur_cy = start_cy + (all_cy - start_cy) * z_p
+        win_w = min(float(base_w), max(float(target_w), float(base_w) / zoom))
+        win_h = min(float(base_h), max(float(target_h), float(base_h) / zoom))
+        x0 = max(0.0, min(float(base_w) - win_w, cur_cx - win_w / 2.0))
+        y0 = max(0.0, min(float(base_h) - win_h, cur_cy - win_h / 2.0))
+        crop = canvas.crop((x0, y0, x0 + win_w, y0 + win_h))
+        map_arr = np.asarray(crop.resize((target_w, target_h), Image.Resampling.BILINEAR), dtype=np.float32)
+
+        # Soft cross-dissolve from last frame into map over first 0.5s
+        if t_c < 0.5:
+            dissolve = _ease_in_out_cubic(t_c / 0.5)
+            frame = crisp_center_arr * (1.0 - dissolve) + map_arr * dissolve
+        else:
+            frame = map_arr
+
+        return _apply_tail_dim_and_bgm(frame, t_c, duration, bgm_rgb, bgm_a_base)
+
+    return VideoClip(make_frame, duration=duration)
+
+
+def _make_memory_rewind_flash_outro_clip(
+    center_frame_rgb: np.ndarray,
+    flash_image_paths: list[Path],
+    hero_image_path: Optional[Path],
+    *,
+    music_credit: str = "",
+    target_w: int = 1080,
+    target_h: int = 1920,
+    font_path: Optional[Path] = None,
+    duration: float = 4.0,
+) -> VideoClip:
+    """Render a 4.0s memory rewind flash outro: rapid montage of 6-8 moments landing on top-scored hero photo."""
+    center_pil = Image.fromarray(center_frame_rgb.astype(np.uint8)).convert("RGB")
+    if center_pil.size != (target_w, target_h):
+        center_pil = ImageOps.fit(center_pil, (target_w, target_h), method=Image.Resampling.LANCZOS)
+    crisp_center_arr = np.asarray(center_pil, dtype=np.float32)
+
+    flash_arrays: list[np.ndarray] = []
+    for p in flash_image_paths[:8]:
+        try:
+            with Image.open(p) as raw:
+                im = ImageOps.exif_transpose(raw).convert("RGB")
+                fitted = ImageOps.fit(im, (target_w, target_h), method=Image.Resampling.LANCZOS)
+                flash_arrays.append(np.asarray(fitted, dtype=np.float32))
+        except Exception:
+            continue
+    if not flash_arrays:
+        flash_arrays = [crisp_center_arr]
+
+    hero_pil = center_pil
+    if hero_image_path and Path(hero_image_path).is_file():
+        try:
+            with Image.open(hero_image_path) as raw:
+                im = ImageOps.exif_transpose(raw).convert("RGB")
+                hero_w = int(round(target_w * 1.10))
+                hero_h = int(round(target_h * 1.10))
+                hero_pil = ImageOps.fit(im, (hero_w, hero_h), method=Image.Resampling.LANCZOS)
+        except Exception:
+            hero_pil = center_pil.resize((int(round(target_w * 1.10)), int(round(target_h * 1.10))), Image.Resampling.LANCZOS)
+    else:
+        hero_pil = center_pil.resize((int(round(target_w * 1.10)), int(round(target_h * 1.10))), Image.Resampling.LANCZOS)
+
+    bgm_rgba = _make_centered_bgm_badge_rgba(music_credit, target_w, target_h, font_path)
+    bgm_rgb = bgm_rgba[:, :, :3].astype(np.float32) if bgm_rgba is not None else None
+    bgm_a_base = (bgm_rgba[:, :, 3:4].astype(np.float32) / 255.0) if bgm_rgba is not None else None
+
+    flash_start = 0.35
+    flash_end = 1.80
+    flash_span = max(0.2, flash_end - flash_start)
+    n_flash = len(flash_arrays)
+
+    def make_frame(t: float) -> np.ndarray:
+        t_c = max(0.0, min(duration, float(t)))
+        if t_c < flash_start:
+            frame = crisp_center_arr
+        elif t_c < flash_end:
+            pos = ((t_c - flash_start) / flash_span) * n_flash
+            idx = min(n_flash - 1, int(math.floor(pos)))
+            frac = pos - idx
+            if frac > 0.75 and idx + 1 < n_flash:
+                blend = (frac - 0.75) / 0.25
+                frame = flash_arrays[idx] * (1.0 - blend) + flash_arrays[idx + 1] * blend
+            else:
+                frame = flash_arrays[idx]
+        else:
+            # Slow pull-back on highest-scored hero photo (1.08x -> 1.0x)
+            p_hero = _ease_in_out_cubic((t_c - flash_end) / max(0.4, duration - flash_end))
+            zoom = 1.08 - 0.08 * p_hero
+            cw = hero_pil.width / zoom
+            ch = hero_pil.height / zoom
+            x0 = (hero_pil.width - cw) / 2.0
+            y0 = (hero_pil.height - ch) / 2.0
+            crop = hero_pil.crop((x0, y0, x0 + cw, y0 + ch))
+            frame = np.asarray(crop.resize((target_w, target_h), Image.Resampling.BILINEAR), dtype=np.float32)
+
+        return _apply_tail_dim_and_bgm(frame, t_c, duration, bgm_rgb, bgm_a_base)
+
+    return VideoClip(make_frame, duration=duration)
+
+
 def render_highlight_video(
     edl: EditDecisionList,
     media_map: dict[str, MediaItem],
@@ -1666,6 +2045,8 @@ def render_highlight_video(
     map_tile_cache_dir: Optional[Path] = None,
     outro_wall_items: Optional[list[MediaItem]] = None,
     outro_wall_duration_sec: float = 4.0,
+    outro_style: str = "photo_wall_zoom_out",
+    outro_route_points: Optional[list[dict]] = None,
 ) -> float:
     """Stage 5: Render the final 1080x1920 highlight video with trip theme colors, story cards, map transitions, award badges, and ducked BGM."""
     palette = _resolve_theme_palette(theme_primary_color, theme_bg_color)
@@ -1782,21 +2163,73 @@ def render_highlight_video(
                 last_clip = video_clips[-1]
                 last_t = max(0.0, float(last_clip.duration or 0.1) - (1.0 / max(fps, 1)))
                 last_frame_rgb = last_clip.get_frame(last_t)
-                outro_wall_clip = _make_photo_wall_outro_clip(
-                    center_frame_rgb=last_frame_rgb,
-                    wall_image_paths=wall_paths,
-                    music_credit=music_credit,
-                    target_w=target_w,
-                    target_h=target_h,
-                    font_path=font_path,
-                    duration=float(outro_wall_duration_sec),
-                    palette=palette,
+                chosen_style = select_outro_style(
+                    requested_style=outro_style,
+                    has_map_route=bool(outro_route_points and len(outro_route_points) >= 2),
                 )
+                if chosen_style == "filmstrip_roll":
+                    outro_wall_clip = _make_filmstrip_roll_outro_clip(
+                        center_frame_rgb=last_frame_rgb,
+                        wall_image_paths=wall_paths,
+                        music_credit=music_credit,
+                        target_w=target_w,
+                        target_h=target_h,
+                        font_path=font_path,
+                        duration=float(outro_wall_duration_sec),
+                    )
+                elif chosen_style == "journey_map_recap" and outro_route_points and len(outro_route_points) >= 2:
+                    outro_wall_clip = _make_journey_map_recap_outro_clip(
+                        center_frame_rgb=last_frame_rgb,
+                        route_points=outro_route_points,
+                        music_credit=music_credit,
+                        target_w=target_w,
+                        target_h=target_h,
+                        font_path=font_path,
+                        duration=float(outro_wall_duration_sec),
+                        palette=palette,
+                        map_tile_cache_dir=map_tile_cache_dir,
+                    )
+                elif chosen_style == "memory_rewind_flash":
+                    # Pick highest-scored photo in features_map as final hero frame
+                    best_hero_path: Optional[Path] = None
+                    best_hero_score = -1.0
+                    for mid, m_obj in media_map.items():
+                        if m_obj.media_type != "photo":
+                            continue
+                        p_cand = m_obj.file_path if m_obj.file_path and Path(m_obj.file_path).is_file() else m_obj.thumbnail_path
+                        if not p_cand or not Path(p_cand).is_file():
+                            continue
+                        f_obj = features_map.get(mid)
+                        sc = float(getattr(f_obj, "decision_score", None) or getattr(f_obj, "overall_score", 0.0) or 0.0)
+                        if sc > best_hero_score:
+                            best_hero_score = sc
+                            best_hero_path = Path(p_cand)
+                    outro_wall_clip = _make_memory_rewind_flash_outro_clip(
+                        center_frame_rgb=last_frame_rgb,
+                        flash_image_paths=wall_paths,
+                        hero_image_path=best_hero_path,
+                        music_credit=music_credit,
+                        target_w=target_w,
+                        target_h=target_h,
+                        font_path=font_path,
+                        duration=float(outro_wall_duration_sec),
+                    )
+                else:
+                    outro_wall_clip = _make_photo_wall_outro_clip(
+                        center_frame_rgb=last_frame_rgb,
+                        wall_image_paths=wall_paths,
+                        music_credit=music_credit,
+                        target_w=target_w,
+                        target_h=target_h,
+                        font_path=font_path,
+                        duration=float(outro_wall_duration_sec),
+                        palette=palette,
+                    )
                 video_clips.append(outro_wall_clip)
                 cleanup_clips.append(outro_wall_clip)
                 used_photo_wall_outro = True
             except Exception as exc:
-                print(f"[renderer] photo-wall outro skipped: {exc}")
+                print(f"[renderer] outro ({outro_style}) skipped: {exc}")
 
         base_video = concatenate_videoclips(video_clips, method="compose")
         cleanup_clips.append(base_video)

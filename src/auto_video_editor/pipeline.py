@@ -29,7 +29,7 @@ from .stages.geo_context import (
     sanitize_location_label,
 )
 from .stages.loader import LocalFolderSource, MediaSource
-from .stages.renderer import render_highlight_video
+from .stages.renderer import render_highlight_video, select_outro_style
 from .stages.vision import GCPVisionAnalyzer, LocalVisionAnalyzer, deduplicate_and_filter
 
 
@@ -495,6 +495,25 @@ def run_pipeline(
             selected_ids=selected_ids,
             last_media_id=last_media_id,
         )
+        effective_route_points = list(config.outro_route_points or [])
+        if len(effective_route_points) < 2:
+            # Fallback to chronological geo-anchored media points if itinerary routePoints not provided
+            for m_item in sorted(candidates, key=lambda x: x.captured_at.timestamp() if x.captured_at else 0.0):
+                if m_item.lat is None or m_item.lng is None:
+                    continue
+                if effective_route_points and abs(effective_route_points[-1]["lat"] - m_item.lat) < 0.001 and abs(effective_route_points[-1]["lng"] - m_item.lng) < 0.001:
+                    continue
+                effective_route_points.append({
+                    "name": str(m_item.spot_name or "")[:16],
+                    "lat": float(m_item.lat),
+                    "lng": float(m_item.lng),
+                })
+
+        outro_style_used = select_outro_style(
+            requested_style=config.outro_style,
+            used_styles=config.used_outro_styles,
+            has_map_route=len(effective_route_points) >= 2,
+        )
 
         actual_duration = render_highlight_video(
             edl=edl,
@@ -513,6 +532,8 @@ def run_pipeline(
             map_tile_source=config.map_tile_source,
             map_tile_cache_dir=config.workspace_tmp_dir / "map_tiles",
             outro_wall_items=outro_wall_items,
+            outro_style=outro_style_used,
+            outro_route_points=effective_route_points,
         )
 
         edl_path.write_text(edl.model_dump_json(indent=2), encoding="utf-8")
@@ -552,6 +573,7 @@ def run_pipeline(
             featured_landmarks=featured_landmarks,
             title=edl.title or config.title,
             subtitle=edl.subtitle or config.subtitle,
+            outro_style_used=outro_style_used,
             updated_story_summary=edl.updated_story_summary,
             story_cards_count=len(edl.story_cards),
             selected_storage_paths=selected_storage_paths,

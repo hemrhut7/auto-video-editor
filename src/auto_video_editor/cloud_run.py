@@ -12,6 +12,7 @@ from .pipeline import run_pipeline
 from .stages.director import format_date_range_label
 from .stages.firebase_source import (
     FirebaseMediaSource,
+    extract_route_points_for_dates,
     load_highlight_state,
     load_trip_visual_config,
     publish_highlight_result,
@@ -111,6 +112,10 @@ def main() -> int:
             tz_offset_hours=float(visual_cfg.get("tz_offset_hours", 9.0)),
         )
 
+        outro_route_points = extract_route_points_for_dates(
+            visual_cfg.get("daily_itinerary"),
+            covered_dates,
+        )
         # Pre-fetch quotes & menus via source right after Stage 1 loads them
         config = PipelineConfig(
             input_dir=tmp_path,
@@ -128,6 +133,9 @@ def main() -> int:
             menus_file=menus_file,
             trip_story_summary=highlight_state["tripStorySummary"],
             past_titles=highlight_state["pastTitles"],
+            outro_style=os.environ.get("OUTRO_STYLE", "").strip(),
+            used_outro_styles=list(highlight_state.get("usedOutroStyles") or []),
+            outro_route_points=outro_route_points,
             theme_primary_color=visual_cfg["theme_primary_color"],
             theme_bg_color=visual_cfg["theme_bg_color"],
             handdrawn_map_path=visual_cfg["handdrawn_map_path"],

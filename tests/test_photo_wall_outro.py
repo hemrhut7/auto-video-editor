@@ -88,3 +88,74 @@ def test_build_photo_wall_canvas_places_center_and_fills_outer_tiles(tmp_path: P
     st_end = _compute_photo_wall_state(3.6, 4.0, canvas.width, canvas.height, center_box)
     assert 0.50 <= st_end["darken"] <= 0.72
     assert st_end["bgm_alpha"] >= 0.8
+
+
+def test_select_outro_style_rotates_without_repeats_and_respects_override():
+    from auto_video_editor.stages.renderer import OUTRO_STYLES, select_outro_style
+
+    assert len(OUTRO_STYLES) == 4
+    assert set(OUTRO_STYLES) == {
+        "photo_wall_zoom_out",
+        "filmstrip_roll",
+        "journey_map_recap",
+        "memory_rewind_flash",
+    }
+
+    # Explicit override respected
+    assert select_outro_style(requested_style="filmstrip_roll", used_styles=["filmstrip_roll"], has_map_route=True) == "filmstrip_roll"
+    # Map override falls back cleanly when no map route points available
+    assert select_outro_style(requested_style="journey_map_recap", used_styles=[], has_map_route=False) == "photo_wall_zoom_out"
+
+    # Full 4-episode rotation uses all 4 styles without repeating
+    used = []
+    for _ in range(4):
+        picked = select_outro_style(used_styles=used, has_map_route=True)
+        assert picked not in used
+        used.append(picked)
+    assert set(used) == set(OUTRO_STYLES)
+
+    # 5th episode starts a new cycle and does NOT repeat the 4th episode's style
+    fifth = select_outro_style(used_styles=used, has_map_route=True)
+    assert fifth in OUTRO_STYLES and fifth != used[-1]
+
+    # Without map route points, skips journey_map_recap and rotates among the other 3
+    used_nomap = []
+    for _ in range(3):
+        picked = select_outro_style(used_styles=used_nomap, has_map_route=False)
+        assert picked != "journey_map_recap"
+        assert picked not in used_nomap
+        used_nomap.append(picked)
+
+
+def test_build_filmstrip_canvas_and_extract_route_points(tmp_path: Path):
+    from auto_video_editor.stages.renderer import _build_filmstrip_canvas
+    from auto_video_editor.stages.firebase_source import extract_route_points_for_dates
+
+    center = Image.new("RGB", (180, 320), (220, 40, 40))
+    others = [
+        _make_solid_jpg(tmp_path / "f1.jpg", (40, 220, 40)),
+        _make_solid_jpg(tmp_path / "f2.jpg", (40, 40, 220)),
+        _make_solid_jpg(tmp_path / "f3.jpg", (220, 220, 40)),
+    ]
+    strip, frame0_box = _build_filmstrip_canvas(center, others, frame_w=180, frame_h=320, max_frames=5)
+    assert strip.width > 180 * 4
+    assert strip.height > 320  # includes top & bottom film sprocket bars
+    x0, y0, x1, y1 = frame0_box
+    assert (x1 - x0, y1 - y0) == (180, 320)
+
+    daily_itinerary = {
+        "2026-12-17": {
+            "routePoints": [
+                {"name": "高松港", "lat": 34.3527, "lng": 134.0481},
+                {"name": "天使之路", "lat": 34.4776, "lng": 134.1886},
+            ]
+        },
+        "2026-12-18": {
+            "routePoints": [
+                {"name": "金刀比羅宮", "lat": 34.1840, "lng": 133.8094},
+            ]
+        },
+    }
+    pts = extract_route_points_for_dates(daily_itinerary, ["2026-12-17", "2026-12-18"])
+    assert len(pts) == 3
+    assert [p["name"] for p in pts] == ["高松港", "天使之路", "金刀比羅宮"]

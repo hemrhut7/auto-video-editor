@@ -260,6 +260,7 @@ class PipelineReport(BaseModel):
     featured_landmarks: list[str] = Field(default_factory=list)
     title: str = ""
     subtitle: str = ""
+    outro_style_used: str = ""
     updated_story_summary: str = ""
     story_cards_count: int = 0
     selected_storage_paths: list[str] = Field(default_factory=list)
