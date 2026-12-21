@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 from pydantic import BaseModel
 
+from ..config import DEFAULT_GEMINI_FALLBACK_CHAIN
 from ..models import GeoCluster, MediaItem, QuoteEntry, SpotEntry, VisionFeatures
 
 QUOTE_SCORE_BOOST = 0.25
@@ -46,9 +48,392 @@ def is_generic_shop_or_category_label(label: Optional[str]) -> bool:
     return False
 
 
+_SIMPLIFIED_OR_SHINJITAI_TO_TRAD = str.maketrans(
+    {
+        # Simplified Chinese & Japanese Shinjitai commonly found in place/landmark names
+        "东": "東",
+        "关": "關",
+        "广": "廣",
+        "広": "廣",
+        "国": "國",
+        "区": "區",
+        "县": "縣",
+        "県": "縣",
+        "岛": "島",
+        "屿": "嶼",
+        "浜": "濱",
+        "滨": "濱",
+        "滩": "灘",
+        "湾": "灣",
+        "駅": "站",
+        "沢": "澤",
+        "泽": "澤",
+        "滝": "瀧",
+        "桜": "櫻",
+        "樱": "櫻",
+        "鉄": "鐵",
+        "铁": "鐵",
+        "辺": "邊",
+        "边": "邊",
+        "豊": "豐",
+        "丰": "豐",
+        "栄": "榮",
+        "荣": "榮",
+        "黒": "黑",
+        "竜": "龍",
+        "龙": "龍",
+        "蔵": "藏",
+        "塩": "鹽",
+        "盐": "鹽",
+        "観": "觀",
+        "观": "觀",
+        "楽": "樂",
+        "乐": "樂",
+        "万": "萬",
+        "与": "與",
+        "长": "長",
+        "门": "門",
+        "马": "馬",
+        "鸟": "鳥",
+        "鹤": "鶴",
+        "钏": "釧",
+        "带": "帶",
+        "别": "別",
+        "汤": "湯",
+        "温": "溫",
+        "宫": "宮",
+        "桥": "橋",
+        "园": "園",
+        "场": "場",
+        "楼": "樓",
+        "华": "華",
+        "兴": "興",
+        "达": "達",
+        "运": "運",
+        "进": "進",
+        "连": "連",
+        "阳": "陽",
+        "阴": "陰",
+        "陆": "陸",
+        "际": "際",
+        "风": "風",
+        "飞": "飛",
+        "馆": "館",
+        "饭": "飯",
+        "鲜": "鮮",
+        "鱼": "魚",
+        "鸣": "鳴",
+        "麦": "麥",
+        "齐": "齊",
+        "亀": "龜",
+        "龟": "龜",
+        "渋": "澀",
+        "浅": "淺",
+        "剣": "劍",
+        "剑": "劍",
+        "浄": "淨",
+        "净": "淨",
+        "渓": "溪",
+        "銭": "錢",
+        "钱": "錢",
+        "网": "網",
+        "狱": "獄",
+        "监": "監",
+        "庙": "廟",
+        "岭": "嶺",
+        "峡": "峽",
+        "机": "機",
+        "车": "車",
+        "线": "線",
+        "厅": "廳",
+        "阁": "閣",
+        "钟": "鐘",
+        "冈": "岡",
+        "岗": "崗",
+        "热": "熱",
+        "雾": "霧",
+        "云": "雲",
+        "红": "紅",
+        "蓝": "藍",
+        "绿": "綠",
+        "黄": "黃",
+        "银": "銀",
+        "铜": "銅",
+        "宝": "寶",
+        "凤": "鳳",
+        "鹰": "鷹",
+        "鸽": "鴿",
+        "猫": "貓",
+        "鲸": "鯨",
+        "虾": "蝦",
+        "贝": "貝",
+        "枫": "楓",
+        "叶": "葉",
+        "树": "樹",
+        "鸡": "雞",
+        "鸭": "鴨",
+        "猪": "豬",
+        "爱": "愛",
+        "恋": "戀",
+        "梦": "夢",
+        "欢": "歡",
+        "庆": "慶",
+        "寿": "壽",
+        "宁": "寧",
+        "静": "靜",
+        "圣": "聖",
+        "药": "藥",
+        "师": "師",
+        "将": "將",
+        "军": "軍",
+        "农": "農",
+        "学": "學",
+        "书": "書",
+        "画": "畫",
+        "艺": "藝",
+        "术": "術",
+        "历": "歷",
+        "纪": "紀",
+        "动": "動",
+        "游": "遊",
+        "厦": "廈",
+        "庄": "莊",
+        "轩": "軒",
+        "乡": "鄉",
+        "镇": "鎮",
+        "处": "處",
+        "点": "點",
+        "内": "內",
+        "旧": "舊",
+        "宽": "寬",
+        "远": "遠",
+        "坏": "壞",
+        "丑": "醜",
+        "岁": "歲",
+        "节": "節",
+        "会": "會",
+        "览": "覽",
+        "剧": "劇",
+        "体": "體",
+        "图": "圖",
+        "宾": "賓",
+        "货": "貨",
+        "码": "碼",
+        "头": "頭",
+        "缆": "纜",
+        "灯": "燈",
+        "遗": "遺",
+        "迹": "跡",
+        "胜": "勝",
+        "护": "護",
+        "产": "產",
+        "开": "開",
+        "拓": "拓",
+        "萨": "薩",
+        "幌": "幌",
+    }
+)
+_CJK_IDEOGRAPH_RE = re.compile(r"[\u4e00-\u9fff]")
+_JAPANESE_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+
+
+def normalize_to_traditional_chinese_chars(text: Optional[str]) -> str:
+    """Deterministically normalize common Simplified Chinese & Japanese Shinjitai chars to Traditional Chinese."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    return cleaned.translate(_SIMPLIFIED_OR_SHINJITAI_TO_TRAD)
+
+
+def needs_traditional_chinese_translation(label: Optional[str]) -> bool:
+    """Return True if a landmark/place label contains Japanese kana or lacks CJK characters (e.g., English)."""
+    text = normalize_to_traditional_chinese_chars(label)
+    if not text:
+        return False
+    if _JAPANESE_KANA_RE.search(text):
+        return True
+    if not _CJK_IDEOGRAPH_RE.search(text):
+        return True
+    return False
+
+
+def translate_labels_to_traditional_chinese(
+    labels: list[str],
+    api_key: Optional[str],
+    *,
+    model_chain: Optional[list[str]] = None,
+) -> dict[str, str]:
+    """Batch-translate non-Traditional-Chinese landmark/area labels into Taiwan Traditional Chinese via Gemini."""
+    pending: list[str] = []
+    seen: set[str] = set()
+    for raw in labels:
+        norm = normalize_to_traditional_chinese_chars(raw)
+        if not norm or norm in seen or not needs_traditional_chinese_translation(norm):
+            continue
+        seen.add(norm)
+        pending.append(norm)
+
+    if not pending or not api_key:
+        return {}
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    models = list(dict.fromkeys((model_chain or []) + DEFAULT_GEMINI_FALLBACK_CHAIN))
+    prompt = (
+        "請將以下旅遊地標或地區名稱全部翻譯並轉換為台灣慣用的繁體中文地名。\n"
+        "嚴格要求：\n"
+        "1. 每個結果必須是自然、正確的純繁體中文（嚴禁英文、日文平假名／片假名或簡體中文）。\n"
+        "2. 保留簡潔易讀的地名或著名地標名（例如 Sapporo -> 札幌、Otaru Canal -> 小樽運河、Hakodate -> 函館、Ritsurin Garden -> 栗林公園）。\n"
+        "3. 請回傳純 JSON 物件，key 為原始輸入字串，value 為對應的繁體中文地名。\n\n"
+        f"待翻譯清單 (JSON)：\n{json.dumps(pending, ensure_ascii=False, indent=2)}"
+    )
+
+    for candidate_model in models:
+        try:
+            resp = client.models.generate_content(
+                model=candidate_model,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                ),
+            )
+            parsed = json.loads(resp.text or "{}")
+            if not isinstance(parsed, dict):
+                continue
+            out: dict[str, str] = {}
+            for src in pending:
+                val = parsed.get(src)
+                if not isinstance(val, str):
+                    continue
+                trad = normalize_to_traditional_chinese_chars(val)
+                if trad and not needs_traditional_chinese_translation(trad):
+                    out[src] = trad
+            return out
+        except Exception as exc:
+            print(f"[GeoContext] Traditional Chinese label translation failed on {candidate_model}: {exc}")
+            continue
+    return {}
+
+
+def enforce_traditional_chinese_labels(
+    *,
+    items: Optional[list[MediaItem]] = None,
+    clusters: Optional[list[GeoCluster]] = None,
+    features: Optional[dict[str, VisionFeatures]] = None,
+    edl: Optional[Any] = None,
+    outro_route_points: Optional[list[dict[str, Any]]] = None,
+    api_key: Optional[str] = None,
+    model_chain: Optional[list[str]] = None,
+    translator_fn: Optional[Callable[[list[str]], dict[str, str]]] = None,
+) -> dict[str, str]:
+    """
+    Normalize all landmark/area labels across items, geo clusters, Vision features, EDL clips,
+    map transitions, and outro route points into Traditional Chinese.
+    Performs deterministic char normalization first, then one batch translation for any remaining
+    English or Japanese-kana labels.
+    """
+    to_translate: list[str] = []
+
+    def _collect_and_normalize(raw: Optional[str]) -> Optional[str]:
+        if raw is None:
+            return None
+        norm = normalize_to_traditional_chinese_chars(raw)
+        if not norm:
+            return norm
+        if needs_traditional_chinese_translation(norm):
+            to_translate.append(norm)
+        return norm
+
+    for item in items or []:
+        if item.spot_name:
+            item.spot_name = _collect_and_normalize(item.spot_name)
+
+    for cl in clusters or []:
+        if cl.place_name:
+            cl.place_name = _collect_and_normalize(cl.place_name)
+
+    for feat in (features or {}).values():
+        if feat.landmarks:
+            feat.landmarks = [
+                norm
+                for lm in feat.landmarks
+                if (norm := _collect_and_normalize(lm))
+            ]
+
+    if edl is not None:
+        for clip in getattr(edl, "clips", []) or []:
+            if clip.landmark_label:
+                clip.landmark_label = _collect_and_normalize(clip.landmark_label)
+        for tr in getattr(edl, "map_transitions", []) or []:
+            if tr.from_label:
+                tr.from_label = _collect_and_normalize(tr.from_label) or ""
+            if tr.to_label:
+                tr.to_label = _collect_and_normalize(tr.to_label) or ""
+
+    for pt in outro_route_points or []:
+        if isinstance(pt, dict) and pt.get("name"):
+            pt["name"] = _collect_and_normalize(str(pt["name"])) or ""
+
+    unique_pending = list(dict.fromkeys(to_translate))
+    mapping: dict[str, str] = {}
+    if unique_pending:
+        raw_map = (
+            translator_fn(unique_pending)
+            if translator_fn is not None
+            else translate_labels_to_traditional_chinese(
+                unique_pending,
+                api_key=api_key,
+                model_chain=model_chain,
+            )
+        )
+        for k, v in (raw_map or {}).items():
+            trad = normalize_to_traditional_chinese_chars(v)
+            if trad and not needs_traditional_chinese_translation(trad):
+                mapping[normalize_to_traditional_chinese_chars(k)] = trad
+
+    if not mapping:
+        return mapping
+
+    def _apply(val: Optional[str]) -> Optional[str]:
+        if not val:
+            return val
+        return mapping.get(val, val)
+
+    for item in items or []:
+        if item.spot_name:
+            item.spot_name = _apply(item.spot_name)
+
+    for cl in clusters or []:
+        if cl.place_name:
+            cl.place_name = _apply(cl.place_name)
+
+    for feat in (features or {}).values():
+        if feat.landmarks:
+            feat.landmarks = [mapping.get(lm, lm) for lm in feat.landmarks]
+
+    if edl is not None:
+        for clip in getattr(edl, "clips", []) or []:
+            if clip.landmark_label:
+                clip.landmark_label = _apply(clip.landmark_label)
+        for tr in getattr(edl, "map_transitions", []) or []:
+            if tr.from_label:
+                tr.from_label = mapping.get(tr.from_label, tr.from_label)
+            if tr.to_label:
+                tr.to_label = mapping.get(tr.to_label, tr.to_label)
+
+    for pt in outro_route_points or []:
+        if isinstance(pt, dict) and pt.get("name"):
+            pt["name"] = mapping.get(pt["name"], pt["name"])[:16]
+
+    return mapping
+
+
 def sanitize_location_label(label: Optional[str]) -> Optional[str]:
-    """Normalize a place/landmark label and drop time-slot, generic travel, or shop-category labels."""
-    text = str(label or "").strip()
+    """Normalize a place/landmark label to Traditional Chinese and drop time-slot, generic travel, or shop-category labels."""
+    text = normalize_to_traditional_chinese_chars(label)
     if not text or text.endswith("時段") or text == "旅途移動":
         return None
     if is_generic_shop_or_category_label(text):
@@ -130,7 +515,7 @@ def _reverse_geocode_nominatim(
         return (cache[cache_key] or None), False
 
     query = urllib.parse.urlencode(
-        {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lng:.6f}", "zoom": "12", "accept-language": "zh-TW,zh,en"}
+        {"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lng:.6f}", "zoom": "12", "accept-language": "zh-Hant,zh-TW,zh-HK,zh,en"}
     )
     url = f"https://nominatim.openstreetmap.org/reverse?{query}"
     req = urllib.request.Request(
@@ -154,7 +539,7 @@ def _reverse_geocode_nominatim(
             or addr.get("state")
         )
         if raw_name:
-            name = str(raw_name).strip()
+            name = normalize_to_traditional_chinese_chars(str(raw_name))
     except Exception:
         pass
     finally:

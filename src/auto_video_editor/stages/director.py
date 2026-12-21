@@ -24,7 +24,11 @@ from ..models import (
     StoryCard,
     VisionFeatures,
 )
-from .geo_context import is_generic_shop_or_category_label, sanitize_location_label
+from .geo_context import (
+    is_generic_shop_or_category_label,
+    needs_traditional_chinese_translation,
+    sanitize_location_label,
+)
 from .video_selector import (
     clamp_video_segment,
     compute_fallback_video_segment,
@@ -145,56 +149,54 @@ def _order_clips_by_area_chapters(
     media_map: dict[str, MediaItem],
 ) -> list[EDLClip]:
     """
-    Merge clips from the same geographic area into contiguous chapters ordered by each
-    chapter's representative (median) timestamp, then chronologically within each chapter.
-    Eliminates cross-area ping-ponging and keeps no-EXIF GPS clips inside their area chapter.
+    Preserve true chronological order (`captured_at`) so real A -> B -> C day-trip return routes
+    are never scrambled. Clips missing `captured_at` are anchored right after the last timestamped
+    clip of their matching geographic area (if any) so they stay in context.
     """
     if len(clips) <= 1:
         return list(clips)
 
-    chapters: dict[str, list[tuple[int, EDLClip]]] = {}
-    chapter_order: list[str] = []
-    for idx, clip in enumerate(clips):
+    def _area_key(clip: EDLClip) -> str:
         item = media_map.get(clip.media_id)
-        area_key = (
+        return (
             (item.cluster_id if item and item.cluster_id else None)
             or (sanitize_location_label(item.spot_name) if item else None)
             or sanitize_location_label(clip.landmark_label)
             or "__nogps__"
         )
-        if area_key not in chapters:
-            chapters[area_key] = []
-            chapter_order.append(area_key)
-        chapters[area_key].append((idx, clip))
 
-    def _chapter_sort_key(area_key: str) -> tuple[int, float, int]:
-        entries = chapters[area_key]
-        ts_list = sorted(
-            media_map[c.media_id].captured_at.timestamp()
-            for _, c in entries
-            if c.media_id in media_map and media_map[c.media_id].captured_at is not None
-        )
-        first_idx = entries[0][0]
-        if not ts_list:
-            return (1, float(first_idx), first_idx)
-        median_ts = ts_list[len(ts_list) // 2]
-        return (0, median_ts, first_idx)
+    def _ts(clip: EDLClip) -> Optional[float]:
+        item = media_map.get(clip.media_id)
+        if item is None or item.captured_at is None:
+            return None
+        dt = item.captured_at
+        if dt.tzinfo is not None:
+            return dt.replace(tzinfo=None).timestamp()
+        return dt.timestamp()
 
-    ordered_keys = sorted(chapter_order, key=_chapter_sort_key)
-    result: list[EDLClip] = []
-    for area_key in ordered_keys:
-        entries = chapters[area_key]
-        entries.sort(
-            key=lambda pair: (
-                0 if media_map[pair[1].media_id].captured_at is not None else 1,
-                media_map[pair[1].media_id].captured_at.timestamp()
-                if media_map[pair[1].media_id].captured_at is not None
-                else float(pair[0]),
-                pair[0],
-            )
-        )
-        result.extend(pair[1] for pair in entries)
-    return result
+    timed: list[tuple[float, int, EDLClip]] = []
+    untimed: list[tuple[int, EDLClip]] = []
+    for idx, clip in enumerate(clips):
+        ts = _ts(clip)
+        if ts is not None:
+            timed.append((ts, idx, clip))
+        else:
+            untimed.append((idx, clip))
+
+    timed.sort(key=lambda pair: (pair[0], pair[1]))
+    ordered: list[EDLClip] = [pair[2] for pair in timed]
+
+    # Insert untimed clips right after the last clip sharing the same area_key
+    for _, clip in untimed:
+        ak = _area_key(clip)
+        insert_pos = len(ordered)
+        if ak != "__nogps__":
+            for pos in range(len(ordered) - 1, -1, -1):
+                if _area_key(ordered[pos]) == ak:
+                    insert_pos = pos + 1
+                    break
+        ordered.insert(insert_pos, clip)
+    return ordered
 
 
 def format_highlight_date_subtitle(
@@ -302,10 +304,16 @@ def _sanitize_edl(
             clip.end_sec = 0.0
             clip.duration_sec = round(max(1.0, min(clip.duration_sec, 6.0)), 3)
 
-        # Strictly prefer verified area / major itinerary spot name; never leak unverified shop/category labels
+        # Strictly prefer verified Traditional Chinese area / major itinerary spot name;
+        # if spot_name is still non-Traditional-Chinese (e.g. English/kana) and AI provided clean Traditional Chinese, prefer AI label.
         verified_area = sanitize_location_label(item.spot_name)
         ai_label = sanitize_location_label(clip.landmark_label)
-        clip.landmark_label = verified_area or ai_label
+        if verified_area and not needs_traditional_chinese_translation(verified_area):
+            clip.landmark_label = verified_area
+        elif ai_label and not needs_traditional_chinese_translation(ai_label):
+            clip.landmark_label = ai_label
+        else:
+            clip.landmark_label = verified_area or ai_label
 
         clip.award_badge = None
 
@@ -769,7 +777,7 @@ class GeminiDirector(Director):
 任務要求：
 1. 目標總長度：{duration_plan.target_duration_sec} 秒（請讓所有 clips 的 duration_sec 總和盡量等於 {duration_plan.target_duration_sec} 秒）。
 2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），請嚴格依照素材的拍攝時間（captured_at）先後順序排列，呈現真實旅途回憶動線。
-3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，同一個大地區的素材請集中連貫安排，避免跨城市來回跳動；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 僅可填寫大區域地名或行程表主要景點名（嚴格參考 spot_name 或 location_clusters.place_name），嚴禁填入具體小店名、餐廳分類詞（如「專賣店」「咖啡廳」「烘焙甜點」）或「早餐時段」等時段名稱。
+3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，同一個大地區的素材請集中連貫安排，避免跨城市來回跳動；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 僅可填寫大區域地名或行程表主要景點名（嚴格參考 spot_name 或 location_clusters.place_name），且**必須強制使用台灣繁體中文（嚴禁英文、日文平假名／片假名或簡體中文；若原始資料為英文、日文或簡體中文請自動譯為自然繁體中文地名）**，嚴禁填入具體小店名、餐廳分類詞（如「專賣店」「咖啡廳」「烘焙甜點」）或「早餐時段」等時段名稱。
 4. 短片處理：若選中 type="video" 的素材，請優先採用 recommended_start_sec ～ recommended_end_sec（長度維持 3.0～6.0 秒；若該影片原長短於 3.0 秒，則設定 start_sec=0.0 至原片完整結尾，不強制延長或循環）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
 6. 主題式主標題與日期副標題：主標題 title 請撰寫自然、有畫面感的「地區＋主題」旅遊標題（例如「札幌・小樽美食散策」、「函館冬日溫泉旅記」，≤ 18 字），嚴禁將餐廳分類詞或具體小店名串接成標題；副標題 subtitle 請只填寫日期（例如「2026/12/12」或「2026/12/07 - 12/12」，參考 {subtitle}）。{scenic_instruction}{story_card_instruction}

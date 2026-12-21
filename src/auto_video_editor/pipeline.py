@@ -6,9 +6,9 @@ import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
-from .config import PipelineConfig
+from .config import DEFAULT_GEMINI_FALLBACK_CHAIN, PipelineConfig
 from .duration import plan_duration, plan_dynamic_duration, resolve_auto_duration
 from .models import AudioPlan, MapTransition, MediaItem, MenuHighlightEntry, MusicTrack, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
@@ -24,6 +24,7 @@ from .stages.geo_context import (
     apply_quote_score_boost,
     attach_quotes_to_media,
     cluster_media_by_location,
+    enforce_traditional_chinese_labels,
     load_quotes_file,
     load_spots_file,
     sanitize_location_label,
@@ -86,6 +87,109 @@ def _in_bounds(lat: Optional[float], lng: Optional[float], bounds: dict[str, flo
     return bounds["south"] <= lat <= bounds["north"] and bounds["west"] <= lng <= bounds["east"]
 
 
+def _clip_ts_sec(item: Optional[MediaItem]) -> Optional[float]:
+    if item is None or item.captured_at is None:
+        return None
+    dt = item.captured_at
+    if dt.tzinfo is not None:
+        return dt.replace(tzinfo=None).timestamp()
+    return dt.timestamp()
+
+
+def _detect_teleport_clip_indices(
+    clips: list,
+    media_map: dict,
+    *,
+    min_jump_km: float = 10.0,
+    max_bracket_dist_km: float = 10.0,
+    max_spike_minutes: float = 25.0,
+    max_speed_kmh: float = 150.0,
+) -> set[int]:
+    """
+    Detect isolated GPS teleport spikes (B -> glitch -> B) where a single clip jumps >= min_jump_km
+    away from two closely located bracketing clips (<= max_bracket_dist_km apart) in an
+    impossibly short time window. Preserves real A -> B -> C day trips with plausible travel times.
+    """
+    geo_indices = [
+        idx
+        for idx, c in enumerate(clips)
+        if (m := media_map.get(c.media_id)) is not None and m.lat is not None and m.lng is not None
+    ]
+    outliers: set[int] = set()
+    for pos in range(1, len(geo_indices) - 1):
+        i_prev, i_cur, i_next = geo_indices[pos - 1], geo_indices[pos], geo_indices[pos + 1]
+        m_prev = media_map[clips[i_prev].media_id]
+        m_cur = media_map[clips[i_cur].media_id]
+        m_next = media_map[clips[i_next].media_id]
+
+        d_bracket = _haversine_km(m_prev.lat, m_prev.lng, m_next.lat, m_next.lng)
+        if d_bracket > max_bracket_dist_km:
+            continue
+        d_in = _haversine_km(m_prev.lat, m_prev.lng, m_cur.lat, m_cur.lng)
+        d_out = _haversine_km(m_cur.lat, m_cur.lng, m_next.lat, m_next.lng)
+        if d_in < min_jump_km or d_out < min_jump_km:
+            continue
+
+        t_prev = _clip_ts_sec(m_prev)
+        t_cur = _clip_ts_sec(m_cur)
+        t_next = _clip_ts_sec(m_next)
+        if t_prev is None or t_cur is None or t_next is None:
+            continue
+        total_min = abs(t_next - t_prev) / 60.0
+        dt_in_hr = max(1e-6, abs(t_cur - t_prev) / 3600.0)
+        dt_out_hr = max(1e-6, abs(t_next - t_cur) / 3600.0)
+        if total_min <= max_spike_minutes or (d_in / dt_in_hr > max_speed_kmh and d_out / dt_out_hr > max_speed_kmh):
+            outliers.add(i_cur)
+    return outliers
+
+
+def _validate_map_transitions_with_ai(
+    candidate_metas: list[dict[str, Any]],
+    api_key: Optional[str],
+    *,
+    model_chain: Optional[list[str]] = None,
+    trip_story_summary: str = "",
+) -> Optional[list[int]]:
+    """
+    Ask Gemini to review candidate map transitions (especially A -> B -> C return trips) and return
+    the approved 0-based indices. Returns None on failure so caller falls back to physical heuristics.
+    """
+    if not candidate_metas or not api_key:
+        return None
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    models = list(dict.fromkeys((model_chain or []) + DEFAULT_GEMINI_FALLBACK_CHAIN))
+    prompt = (
+        "你是旅遊路線審核專家。以下是依據照片／影片時間軸產生的候選跨區地圖轉場清單。\n"
+        "請判斷哪些轉場屬於「合理的真實旅遊移動」（包含合理的當日或跨日折返行程，例如早上從 A 區出發 -> 白天去 B 區 -> 傍晚返回 A 區或飯店附近 C 區），"
+        "並剔除明顯屬於 GPS 飄移、補傳錯位或物理上不合理的假轉場。\n"
+        "請回傳純 JSON 物件：{\"approved_indices\": [0, 1, ...]}（保留合理轉場的 0-based index）。\n"
+        f"{f'旅程背景摘要：{trip_story_summary[:300]}' if trip_story_summary else ''}\n"
+        f"候選轉場清單 (JSON)：\n{json.dumps(candidate_metas, ensure_ascii=False, indent=2)}"
+    )
+    for candidate_model in models:
+        try:
+            resp = client.models.generate_content(
+                model=candidate_model,
+                contents=[prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                ),
+            )
+            parsed = json.loads(resp.text or "{}")
+            indices = parsed.get("approved_indices") if isinstance(parsed, dict) else None
+            if isinstance(indices, list):
+                valid = sorted({int(i) for i in indices if isinstance(i, int) and 0 <= i < len(candidate_metas)})
+                return valid
+        except Exception as exc:
+            print(f"[MapTransitions] AI route validation failed on {candidate_model}: {exc}")
+            continue
+    return None
+
+
 def _build_map_transitions(
     edl,
     media_map: dict,
@@ -96,21 +200,36 @@ def _build_map_transitions(
     duration_sec: float = 2.2,
     target_duration_sec: Optional[float] = None,
     max_transition_ratio: float = 0.15,
+    api_key: Optional[str] = None,
+    model_chain: Optional[list[str]] = None,
+    trip_story_summary: str = "",
+    transition_validator_fn: Optional[Callable[[list[dict[str, Any]]], list[int]]] = None,
 ) -> list[MapTransition]:
     if len(edl.clips) < 2:
         return []
+    teleport_outliers = _detect_teleport_clip_indices(edl.clips, media_map, min_jump_km=min_distance_km)
+
     candidates: list[MapTransition] = []
+    candidate_metas: list[dict[str, Any]] = []
     visited_areas: set[str] = set()
-    first_item = media_map.get(edl.clips[0].media_id)
-    first_area = (
-        (first_item.cluster_id if first_item and first_item.cluster_id else None)
-        or sanitize_location_label(edl.clips[0].landmark_label or (first_item.spot_name if first_item else None))
-        or ""
+
+    first_valid_idx = next(
+        (i for i in range(len(edl.clips)) if i not in teleport_outliers),
+        None,
     )
-    if first_area:
-        visited_areas.add(first_area)
+    if first_valid_idx is not None:
+        first_item = media_map.get(edl.clips[first_valid_idx].media_id)
+        first_area = (
+            (first_item.cluster_id if first_item and first_item.cluster_id else None)
+            or sanitize_location_label(edl.clips[first_valid_idx].landmark_label or (first_item.spot_name if first_item else None))
+            or ""
+        )
+        if first_area:
+            visited_areas.add(first_area)
 
     for idx in range(len(edl.clips) - 1):
+        if idx in teleport_outliers or (idx + 1) in teleport_outliers:
+            continue
         c1, c2 = edl.clips[idx], edl.clips[idx + 1]
         m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
         if not m1 or not m2 or m1.lat is None or m1.lng is None or m2.lat is None or m2.lng is None:
@@ -121,26 +240,74 @@ def _build_map_transitions(
         to_lbl = sanitize_location_label(c2.landmark_label or m2.spot_name) or ""
         from_area = (m1.cluster_id or from_lbl)
         to_area = (m2.cluster_id or to_lbl)
-        # Never insert map transition within the same area or when ping-ponging back to an already-visited area
-        if from_area and to_area and (from_area == to_area or to_area in visited_areas):
+        # Never insert map transition within the exact same area
+        if from_area and to_area and from_area == to_area:
             continue
+
         dist = _haversine_km(m1.lat, m1.lng, m2.lat, m2.lng)
-        if dist >= min_distance_km:
-            if to_area:
-                visited_areas.add(to_area)
-            candidates.append(
-                MapTransition(
-                    after_clip_index=idx + 1,
-                    from_lat=float(m1.lat),
-                    from_lng=float(m1.lng),
-                    to_lat=float(m2.lat),
-                    to_lng=float(m2.lng),
-                    from_label=from_lbl,
-                    to_label=to_lbl,
-                    distance_km=round(dist, 1),
-                    duration_sec=duration_sec,
-                )
+        if dist < min_distance_km:
+            continue
+
+        t1 = _clip_ts_sec(m1)
+        t2 = _clip_ts_sec(m2)
+        elapsed_min: Optional[float] = None
+        if t1 is not None and t2 is not None:
+            elapsed_min = round(abs(t2 - t1) / 60.0, 1)
+            # Physically impossible short-window teleport (e.g. > 160 km/h over < 30 min)
+            if elapsed_min < 30.0 and (dist / max(elapsed_min / 60.0, 1e-6)) > 160.0:
+                continue
+
+        is_return_trip = bool(to_area and to_area in visited_areas)
+        if is_return_trip:
+            # Allow genuine return trips (e.g. A -> B -> C day trip) when timestamps confirm plausible elapsed time (>= 45 min);
+            # block un-timestamped revisits by default to avoid unverified ping-pong.
+            if elapsed_min is None or elapsed_min < 45.0:
+                continue
+
+        if to_area:
+            visited_areas.add(to_area)
+        candidates.append(
+            MapTransition(
+                after_clip_index=idx + 1,
+                from_lat=float(m1.lat),
+                from_lng=float(m1.lng),
+                to_lat=float(m2.lat),
+                to_lng=float(m2.lng),
+                from_label=from_lbl,
+                to_label=to_lbl,
+                distance_km=round(dist, 1),
+                duration_sec=duration_sec,
             )
+        )
+        candidate_metas.append(
+            {
+                "index": len(candidates) - 1,
+                "from_label": from_lbl,
+                "to_label": to_lbl,
+                "distance_km": round(dist, 1),
+                "from_time": m1.captured_at.isoformat() if m1.captured_at else None,
+                "to_time": m2.captured_at.isoformat() if m2.captured_at else None,
+                "elapsed_min": elapsed_min,
+                "is_return_trip": is_return_trip,
+            }
+        )
+
+    # Optional AI / custom validator review when return trips exist or explicit validator is provided
+    if candidates and (transition_validator_fn is not None or (api_key and any(m["is_return_trip"] for m in candidate_metas))):
+        approved: Optional[list[int]] = None
+        if transition_validator_fn is not None:
+            approved = transition_validator_fn(candidate_metas)
+        else:
+            approved = _validate_map_transitions_with_ai(
+                candidate_metas,
+                api_key=api_key,
+                model_chain=model_chain,
+                trip_story_summary=trip_story_summary,
+            )
+        if approved is not None:
+            approved_set = set(approved)
+            candidates = [t for i, t in enumerate(candidates) if i in approved_set]
+
     effective_cap = max_transitions
     if target_duration_sec is not None and target_duration_sec > 0 and max_transition_ratio > 0 and duration_sec > 0:
         ratio_cap = int((float(target_duration_sec) * float(max_transition_ratio)) // float(duration_sec))
@@ -317,6 +484,13 @@ def run_pipeline(
             enable_geocode=config.enable_geocode,
             cache_path=config.workspace_tmp_dir / "geocode_cache.json",
         )
+        enforce_traditional_chinese_labels(
+            items=candidates,
+            clusters=geo_clusters,
+            features=features_map,
+            api_key=config.gemini_api_key,
+            model_chain=[config.gemini_model] if config.gemini_model else None,
+        )
         apply_quote_score_boost(candidates, features_map)
 
         # Stage 2c: gemini-decision-1 per-photo curation, junk elimination & ratio recommendation
@@ -455,6 +629,9 @@ def run_pipeline(
             duration_sec=2.2,
             target_duration_sec=target_duration,
             max_transition_ratio=0.15,
+            api_key=config.gemini_api_key,
+            model_chain=[config.gemini_model] if config.gemini_model else None,
+            trip_story_summary=config.trip_story_summary,
         )
         maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
         if is_auto_duration:
@@ -513,6 +690,14 @@ def run_pipeline(
             requested_style=config.outro_style,
             used_styles=config.used_outro_styles,
             has_map_route=len(effective_route_points) >= 2,
+        )
+
+        # Final safeguard: guarantee all rendered landmarks, map transitions & outro route names are Traditional Chinese
+        enforce_traditional_chinese_labels(
+            edl=edl,
+            outro_route_points=effective_route_points,
+            api_key=config.gemini_api_key,
+            model_chain=[config.gemini_model] if config.gemini_model else None,
         )
 
         actual_duration = render_highlight_video(

@@ -542,7 +542,7 @@ class FirebaseMediaSource(MediaSource):
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             list(pool.map(_download_one, enumerate(entries, start=1)))
 
-        items = LocalFolderSource(raw_dir).load_media(temp_dir)
+        items = LocalFolderSource(raw_dir, tz_offset_hours=self.tz_offset_hours).load_media(temp_dir)
         for item in items:
             meta = meta_by_filename.get(item.file_path.name.lower())
             if not meta:

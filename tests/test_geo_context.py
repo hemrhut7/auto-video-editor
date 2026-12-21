@@ -375,3 +375,281 @@ def test_infer_locations_by_capture_time_matches_nearby_anchor_and_skips_conflic
     assert delayed_photo_near_kotohira.coord_source == "time_inferred"
     assert far_time_photo.lat is None and far_time_photo.lng is None
     assert ambiguous_photo.lat is None and ambiguous_photo.lng is None
+
+
+def test_traditional_chinese_landmark_normalization_and_detection():
+    from auto_video_editor.stages.geo_context import (
+        needs_traditional_chinese_translation,
+        normalize_to_traditional_chinese_chars,
+        sanitize_location_label,
+    )
+
+    # Simplified Chinese & Japanese Shinjitai normalized deterministically
+    assert normalize_to_traditional_chinese_chars("函馆市") == "函館市"
+    assert normalize_to_traditional_chinese_chars("网走市") == "網走市"
+    assert normalize_to_traditional_chinese_chars("香川县") == "香川縣"
+    assert normalize_to_traditional_chinese_chars("高松駅") == "高松站"
+    assert normalize_to_traditional_chinese_chars("白浜町") == "白濱町"
+    assert normalize_to_traditional_chinese_chars("小豆岛") == "小豆島"
+    assert sanitize_location_label("函馆市") == "函館市"
+    assert sanitize_location_label("网走监狱") == "網走監獄"
+
+    # Non-Traditional-Chinese detection (English / Japanese kana)
+    assert needs_traditional_chinese_translation("Sapporo") is True
+    assert needs_traditional_chinese_translation("Otaru Canal") is True
+    assert needs_traditional_chinese_translation("さっぽろテレビ塔") is True
+    assert needs_traditional_chinese_translation("ゆめタウン高松") is True
+    assert needs_traditional_chinese_translation("札幌") is False
+    assert needs_traditional_chinese_translation("小樽運河") is False
+    assert needs_traditional_chinese_translation("高松機場 (TAK)") is False
+
+
+def test_enforce_traditional_chinese_labels_translates_all_outputs(tmp_path: Path):
+    from auto_video_editor.models import EDLClip, EditDecisionList, GeoCluster, MapTransition
+    from auto_video_editor.stages.geo_context import enforce_traditional_chinese_labels
+
+    img = tmp_path / "a.jpg"
+    item = MediaItem(
+        media_id="m1",
+        file_path=img,
+        media_type="photo",
+        width=1080,
+        height=1920,
+        spot_name="Sapporo",
+    )
+    cluster = GeoCluster(
+        cluster_id="stop_01",
+        center_lat=43.06,
+        center_lng=141.35,
+        place_name="Hakodate",
+        media_ids=["m1"],
+    )
+    feat = VisionFeatures(media_id="m1", landmarks=["Otaru Canal", "网走监狱"])
+    edl = EditDecisionList(
+        title="旅記",
+        subtitle="2026/12/12",
+        music_id="none",
+        target_duration_sec=5.0,
+        clips=[EDLClip(media_id="m1", duration_sec=2.5, landmark_label="さっぽろテレビ塔")],
+        map_transitions=[
+            MapTransition(
+                after_clip_index=1,
+                from_lat=43.06,
+                from_lng=141.35,
+                to_lat=41.77,
+                to_lng=140.73,
+                from_label="Sapporo",
+                to_label="函馆市",
+                distance_km=150.0,
+            )
+        ],
+    )
+    route_points = [
+        {"name": "Sapporo", "lat": 43.06, "lng": 141.35},
+        {"name": "函馆市", "lat": 41.77, "lng": 140.73},
+    ]
+
+    called_batches = []
+
+    def fake_translator(labels: list[str]) -> dict[str, str]:
+        called_batches.append(sorted(labels))
+        return {
+            "Sapporo": "札幌",
+            "Hakodate": "函館",
+            "Otaru Canal": "小樽運河",
+            "さっぽろテレビ塔": "札幌電視塔",
+        }
+
+    enforce_traditional_chinese_labels(
+        items=[item],
+        clusters=[cluster],
+        features={"m1": feat},
+        edl=edl,
+        outro_route_points=route_points,
+        translator_fn=fake_translator,
+    )
+
+    assert len(called_batches) == 1
+    assert item.spot_name == "札幌"
+    assert cluster.place_name == "函館"
+    assert feat.landmarks == ["小樽運河", "網走監獄"]
+    assert edl.clips[0].landmark_label == "札幌電視塔"
+    assert edl.map_transitions[0].from_label == "札幌"
+    assert edl.map_transitions[0].to_label == "函館市"
+    assert route_points[0]["name"] == "札幌"
+    assert route_points[1]["name"] == "函館市"
+
+
+def test_sanitize_edl_prefers_ai_traditional_chinese_over_english_spot_name(tmp_path: Path):
+    from auto_video_editor.models import EDLClip, EditDecisionList
+    from auto_video_editor.stages.director import _sanitize_edl
+
+    img = tmp_path / "p.jpg"
+    items = {
+        "m1": MediaItem(
+            media_id="m1",
+            file_path=img,
+            media_type="photo",
+            width=1080,
+            height=1920,
+            spot_name="Sapporo",
+        ),
+        "m2": MediaItem(
+            media_id="m2",
+            file_path=img,
+            media_type="photo",
+            width=1080,
+            height=1920,
+            spot_name="函馆市",
+        ),
+    }
+    edl = EditDecisionList(
+        title="北海道冬日散策",
+        subtitle="2026/12/12",
+        music_id="none",
+        target_duration_sec=4.4,
+        clips=[
+            EDLClip(media_id="m1", duration_sec=2.2, landmark_label="札幌"),
+            EDLClip(media_id="m2", duration_sec=2.2, landmark_label="Hakodate"),
+        ],
+    )
+    plan = plan_duration(target_duration_sec=4.4, available_count=2, pace="balanced")
+    san = _sanitize_edl(edl, items, {}, [], plan)
+    # m1: item.spot_name is English ("Sapporo"), so keep Gemini's Traditional Chinese ("札幌")
+    assert san.clips[0].landmark_label == "札幌"
+    # m2: item.spot_name is Simplified ("函馆市") -> normalized to Traditional ("函館市"), preferred over English "Hakodate"
+    assert san.clips[1].landmark_label == "函館市"
+
+
+def test_video_metadata_iso6709_gps_and_creation_time_parsing():
+    from auto_video_editor.stages.loader import _parse_iso6709_location, _parse_video_datetime
+
+    assert _parse_iso6709_location("+43.0620+141.3540+025.00/") == (43.062, 141.354)
+    assert _parse_iso6709_location("-33.8688+151.2093/") == (-33.8688, 151.2093)
+    assert _parse_iso6709_location("invalid") is None
+
+    # QuickTime local timestamp with offset preserves local wall-clock time
+    dt_local = _parse_video_datetime("2026-12-14T11:35:22+0900", tz_offset_hours=9.0)
+    assert dt_local == datetime(2026, 12, 14, 11, 35, 22)
+
+    # MP4 UTC creation_time converts to trip local timezone (+9h)
+    dt_utc = _parse_video_datetime("2026-12-14T02:35:22.000000Z", tz_offset_hours=9.0)
+    assert dt_utc == datetime(2026, 12, 14, 11, 35, 22)
+
+
+def test_chronological_order_preserves_same_day_a_b_c_return_route(tmp_path: Path):
+    from auto_video_editor.models import EDLClip, EditDecisionList
+    from auto_video_editor.stages.director import _sanitize_edl
+
+    img = tmp_path / "p.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0test")
+
+    # Day trip: A (09:00 高松) -> B (13:00 小豆島) -> C (18:00 高松港, same area_01 as A!)
+    items = {
+        "a": MediaItem(
+            media_id="a", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_takamatsu", spot_name="高松",
+            lat=34.3465, lng=134.0475, captured_at=datetime(2026, 12, 17, 9, 0),
+        ),
+        "b": MediaItem(
+            media_id="b", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_shodoshima", spot_name="小豆島",
+            lat=34.4776, lng=134.1886, captured_at=datetime(2026, 12, 17, 13, 0),
+        ),
+        "c": MediaItem(
+            media_id="c", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_takamatsu", spot_name="高松",
+            lat=34.3526, lng=134.0481, captured_at=datetime(2026, 12, 17, 18, 0),
+        ),
+    }
+    edl = EditDecisionList(
+        title="高松・小豆島跳島旅記",
+        music_id="none",
+        target_duration_sec=6.6,
+        clips=[
+            EDLClip(media_id="c", duration_sec=2.2),
+            EDLClip(media_id="a", duration_sec=2.2),
+            EDLClip(media_id="b", duration_sec=2.2),
+        ],
+    )
+    plan = plan_duration(target_duration_sec=6.6, available_count=3, pace="balanced")
+    san = _sanitize_edl(edl, items, {}, [], plan)
+    assert [c.media_id for c in san.clips] == ["a", "b", "c"]
+
+
+def test_map_transitions_allow_plausible_return_trip_and_block_teleport_spike(tmp_path: Path):
+    from auto_video_editor.models import EDLClip, EditDecisionList
+    from auto_video_editor.pipeline import _build_map_transitions
+
+    img = tmp_path / "p.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0test")
+
+    # 1. Legitimate A -> B -> C day trip (Takamatsu 09:00 -> Shodoshima 13:00 -> Takamatsu 18:00, ~19.5 km each way)
+    items_valid = {
+        "a": MediaItem(
+            media_id="a", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_tk", spot_name="高松", lat=34.3465, lng=134.0475,
+            captured_at=datetime(2026, 12, 17, 9, 0),
+        ),
+        "b": MediaItem(
+            media_id="b", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_sd", spot_name="小豆島", lat=34.4776, lng=134.1886,
+            captured_at=datetime(2026, 12, 17, 13, 0),
+        ),
+        "c": MediaItem(
+            media_id="c", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_tk", spot_name="高松", lat=34.3526, lng=134.0481,
+            captured_at=datetime(2026, 12, 17, 18, 0),
+        ),
+    }
+    edl_valid = EditDecisionList(
+        title="高松跳島", music_id="none", target_duration_sec=60.0,
+        clips=[EDLClip(media_id=k, duration_sec=2.0) for k in ("a", "b", "c")],
+    )
+    transitions_valid = _build_map_transitions(edl_valid, items_valid, min_distance_km=10.0)
+    assert len(transitions_valid) == 2
+    assert (transitions_valid[0].from_label, transitions_valid[0].to_label) == ("高松", "小豆島")
+    assert (transitions_valid[1].from_label, transitions_valid[1].to_label) == ("小豆島", "高松")
+
+    # 2. Teleport spike: Shodoshima 12:00 -> Takamatsu hotel 12:05 -> Shodoshima 12:08 (physically impossible)
+    items_spike = {
+        "b1": MediaItem(
+            media_id="b1", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_sd", spot_name="小豆島", lat=34.4776, lng=134.1886,
+            captured_at=datetime(2026, 12, 17, 12, 0),
+        ),
+        "glitch": MediaItem(
+            media_id="glitch", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_tk", spot_name="高松", lat=34.3465, lng=134.0475,
+            captured_at=datetime(2026, 12, 17, 12, 5),
+        ),
+        "b2": MediaItem(
+            media_id="b2", file_path=img, media_type="photo", width=100, height=100,
+            cluster_id="area_sd", spot_name="小豆島", lat=34.4728, lng=134.2737,
+            captured_at=datetime(2026, 12, 17, 12, 8),
+        ),
+    }
+    edl_spike = EditDecisionList(
+        title="小豆島", music_id="none", target_duration_sec=60.0,
+        clips=[EDLClip(media_id=k, duration_sec=2.0) for k in ("b1", "glitch", "b2")],
+    )
+    transitions_spike = _build_map_transitions(edl_spike, items_spike, min_distance_km=10.0)
+    assert len(transitions_spike) == 0
+
+    # 3. AI validator hook can filter out an unreasonable return transition
+    called = []
+
+    def fake_validator(cands: list[dict]) -> list[int]:
+        called.append(cands)
+        return [0]  # approve only the first leg
+
+    filtered = _build_map_transitions(
+        edl_valid,
+        items_valid,
+        min_distance_km=10.0,
+        transition_validator_fn=fake_validator,
+    )
+    assert len(called) == 1
+    assert called[0][1]["is_return_trip"] is True
+    assert len(filtered) == 1
+    assert filtered[0].to_label == "小豆島"
