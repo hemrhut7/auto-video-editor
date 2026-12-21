@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -2027,6 +2028,22 @@ def _make_memory_rewind_flash_outro_clip(
     return VideoClip(make_frame, duration=duration)
 
 
+def _resolve_encode_settings() -> dict:
+    """Resolve fast, multi-core H.264 encode settings aligned with Cloud Run vCPU count."""
+    preset = str(os.environ.get("VIDEO_ENCODE_PRESET", "veryfast") or "veryfast").strip()
+    raw_threads = str(os.environ.get("VIDEO_ENCODE_THREADS", "") or "").strip()
+    if raw_threads.isdigit() and int(raw_threads) > 0:
+        threads = min(16, max(1, int(raw_threads)))
+    else:
+        cpu_n = os.cpu_count() or 4
+        threads = min(16, max(2, cpu_n))
+    return {
+        "preset": preset,
+        "threads": threads,
+        "ffmpeg_params": ["-crf", "21", "-movflags", "+faststart"],
+    }
+
+
 def render_highlight_video(
     edl: EditDecisionList,
     media_map: dict[str, MediaItem],
@@ -2289,14 +2306,16 @@ def render_highlight_video(
             final_video = final_video.with_audio(audio_clip)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        enc_cfg = _resolve_encode_settings()
         final_video.write_videofile(
             str(output_path),
             fps=fps,
             codec="libx264",
             audio_codec="aac" if audio_clip is not None else None,
             audio=audio_clip is not None,
-            preset="medium",
-            threads=4,
+            preset=enc_cfg["preset"],
+            threads=enc_cfg["threads"],
+            ffmpeg_params=enc_cfg["ffmpeg_params"],
             logger=None,
         )
         return total_duration

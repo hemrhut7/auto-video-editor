@@ -97,3 +97,22 @@ def test_offline_pipeline_renders_vertical_mp4(tmp_path: Path):
         assert abs(clip.duration - 6.0) <= 0.5
     finally:
         clip.close()
+
+
+def test_resolve_encode_settings_defaults_and_env_overrides(monkeypatch):
+    from auto_video_editor.stages.renderer import _resolve_encode_settings
+
+    monkeypatch.delenv("VIDEO_ENCODE_PRESET", raising=False)
+    monkeypatch.delenv("VIDEO_ENCODE_THREADS", raising=False)
+    monkeypatch.setattr("os.cpu_count", lambda: 8)
+    cfg = _resolve_encode_settings()
+    assert cfg["preset"] == "veryfast"
+    assert cfg["threads"] == 8
+    assert "-crf" in cfg["ffmpeg_params"] and "21" in cfg["ffmpeg_params"]
+    assert "-movflags" in cfg["ffmpeg_params"] and "+faststart" in cfg["ffmpeg_params"]
+
+    monkeypatch.setenv("VIDEO_ENCODE_PRESET", "faster")
+    monkeypatch.setenv("VIDEO_ENCODE_THREADS", "4")
+    cfg2 = _resolve_encode_settings()
+    assert cfg2["preset"] == "faster"
+    assert cfg2["threads"] == 4
