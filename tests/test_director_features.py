@@ -98,7 +98,7 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
     img = tmp_path / "p.jpg"
     img.write_bytes(b"\xff\xd8\xff\xe0test")
 
-    # 1. Valid thematic AI title is preserved; date subtitle is normalized to "YYYY/MM/DD"
+    # 1. Deterministic date + places title (overrides poetic AI title)
     items_1 = {
         "m1": MediaItem(media_id="m1", file_path=img, media_type="photo", width=100, height=100, spot_name="網走", captured_at=datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)),
         "m2": MediaItem(media_id="m2", file_path=img, media_type="photo", width=100, height=100, spot_name="網走", captured_at=datetime(2026, 12, 8, 11, 0, tzinfo=timezone.utc)),
@@ -114,10 +114,10 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
     )
     plan = plan_duration(target_duration_sec=8.8, available_count=4, pace="balanced")
     san_1 = _sanitize_edl(edl_1, items_1, {}, [], plan)
-    assert san_1.title == "北海道冬日美食散策"
-    assert san_1.subtitle == "2026/12/08"
+    assert san_1.title == "2026.12.08 網走．旭川．札幌"
+    assert san_1.subtitle == "2026.12.08"
 
-    # 1b. Category-polluted or shop-list title is rejected and falls back to clean 2-endpoint area title
+    # 1b. Category-polluted title is ignored and clean date + places title is emitted
     edl_bad_title = EditDecisionList(
         title="日式丼飯與炒飯專賣店（伝説のすた丼屋）・咖啡廳・烘焙甜點",
         subtitle="",
@@ -126,27 +126,27 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
         clips=[EDLClip(media_id=mid, duration_sec=2.2) for mid in ("m1", "m2", "m3", "m4")],
     )
     san_bad = _sanitize_edl(edl_bad_title, items_1, {}, [], plan)
-    assert san_bad.title == "網走 · 札幌"
+    assert san_bad.title == "2026.12.08 網走．旭川．札幌"
 
-    # 2. Multi-day same year + placeholder title -> falls back to 2 endpoints + "YYYY/MM/DD - MM/DD"
+    # 2. Multi-day same month -> "YYYY.MM.DD-DD place1．place2．place3．place4"
     items_2 = {
-        "a": MediaItem(media_id="a", file_path=img, media_type="photo", width=100, height=100, spot_name="高松中央商店街", captured_at=datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)),
-        "b": MediaItem(media_id="b", file_path=img, media_type="photo", width=100, height=100, spot_name="小豆島橄欖公園", captured_at=datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)),
-        "c": MediaItem(media_id="c", file_path=img, media_type="photo", width=100, height=100, spot_name="金刀比羅宮表參道", captured_at=datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)),
-        "d": MediaItem(media_id="d", file_path=img, media_type="photo", width=100, height=100, spot_name="屋島展望台", captured_at=datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)),
+        "a": MediaItem(media_id="a", file_path=img, media_type="photo", width=100, height=100, spot_name="香川", captured_at=datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)),
+        "b": MediaItem(media_id="b", file_path=img, media_type="photo", width=100, height=100, spot_name="滿濃町", captured_at=datetime(2026, 12, 18, 15, 0, tzinfo=timezone.utc)),
+        "c": MediaItem(media_id="c", file_path=img, media_type="photo", width=100, height=100, spot_name="琴平町", captured_at=datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)),
+        "d": MediaItem(media_id="d", file_path=img, media_type="photo", width=100, height=100, spot_name="觀音寺市", captured_at=datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)),
     }
     edl_2 = EditDecisionList(
-        title="fallback",
+        title="香川．琴平山海光影記",
         subtitle="fallback",
         music_id="none",
         target_duration_sec=8.8,
         clips=[EDLClip(media_id=mid, duration_sec=2.2) for mid in ("a", "b", "c", "d")],
     )
     san_2 = _sanitize_edl(edl_2, items_2, {}, [], plan)
-    assert san_2.title == "高松中央商店街 · 屋島展望台"
-    assert san_2.subtitle == "2026/12/16 - 12/19"
+    assert san_2.title == "2026.12.18-19 香川．滿濃町．琴平町．觀音寺市"
+    assert san_2.subtitle == "2026.12.18-19"
 
-    # 3. Cross-year + missing place labels -> keeps valid title + "YYYY/MM/DD - YYYY/MM/DD"
+    # 3. Cross-year + missing place labels -> "YYYY.MM.DD-YYYY.MM.DD <fallback_title>"
     items_3 = {
         "x": MediaItem(media_id="x", file_path=img, media_type="photo", width=100, height=100, captured_at=datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)),
         "y": MediaItem(media_id="y", file_path=img, media_type="photo", width=100, height=100, captured_at=datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)),
@@ -159,10 +159,10 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
         clips=[EDLClip(media_id="x", duration_sec=2.2), EDLClip(media_id="y", duration_sec=2.2)],
     )
     san_3 = _sanitize_edl(edl_3, items_3, {}, [], plan)
-    assert san_3.title == "新年旅程"
-    assert san_3.subtitle == "2026/12/31 - 2027/01/02"
+    assert san_3.title == "2026.12.31-2027.01.02 新年旅程"
+    assert san_3.subtitle == "2026.12.31-2027.01.02"
 
-    # 4. Missing captured_at -> normalize fallback_subtitle ISO range
+    # 4. Missing captured_at -> normalize fallback_subtitle ISO range into title & subtitle
     items_4 = {
         "n1": MediaItem(media_id="n1", file_path=img, media_type="photo", width=100, height=100, spot_name="栗林公園"),
     }
@@ -174,8 +174,8 @@ def test_deterministic_place_title_and_date_subtitle(tmp_path: Path):
         clips=[EDLClip(media_id="n1", duration_sec=2.2)],
     )
     san_4 = _sanitize_edl(edl_4, items_4, {}, [], plan, fallback_subtitle="2026-12-16 ~ 2026-12-18")
-    assert san_4.title == "栗林公園"
-    assert san_4.subtitle == "2026/12/16 - 12/18"
+    assert san_4.title == "2026.12.16-18 栗林公園"
+    assert san_4.subtitle == "2026.12.16-18"
 
 
 def test_sanitize_edl_groups_same_area_chapters_without_ping_pong(tmp_path: Path):

@@ -2238,9 +2238,10 @@ def render_highlight_video(
         layers: list[VideoClip] = [base_video]
         if edl.title:
             intro_dur = min(2.4, total_duration * 0.45)
+            intro_sub = "" if (edl.subtitle and edl.title.startswith(edl.subtitle)) else edl.subtitle
             title_clip = _make_title_overlay(
                 edl.title,
-                edl.subtitle,
+                intro_sub,
                 target_w=target_w,
                 target_h=target_h,
                 font_path=font_path,

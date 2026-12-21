@@ -16,6 +16,7 @@ from .stages.decision_curator import DecisionCurator
 from .stages.director import (
     GeminiDirector,
     LocalHeuristicDirector,
+    format_highlight_title,
     load_music_library,
     rescale_clips_protecting_videos,
 )
@@ -693,12 +694,19 @@ def run_pipeline(
         )
 
         # Final safeguard: guarantee all rendered landmarks, map transitions & outro route names are Traditional Chinese
-        enforce_traditional_chinese_labels(
+        translated_map = enforce_traditional_chinese_labels(
             edl=edl,
             outro_route_points=effective_route_points,
             api_key=config.gemini_api_key,
             model_chain=[config.gemini_model] if config.gemini_model else None,
         )
+        if translated_map:
+            edl.title = format_highlight_title(
+                edl.clips,
+                media_map,
+                fallback_title=edl.title,
+                date_label=edl.subtitle,
+            )
 
         actual_duration = render_highlight_video(
             edl=edl,

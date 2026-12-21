@@ -95,24 +95,29 @@ def _format_concise_caption(item: MediaItem, max_len: int = 18) -> Optional[str]
 
 
 def format_date_range_label(dates: list[date]) -> str:
-    """Format sorted/unique dates as YYYY/MM/DD (single) or YYYY/MM/DD - [YYYY/]MM/DD."""
+    """Format sorted/unique dates as YYYY.MM.DD, YYYY.MM.DD-DD, YYYY.MM.DD-MM.DD, or YYYY.MM.DD-YYYY.MM.DD."""
     unique = sorted(set(dates))
     if not unique:
         return ""
     start, end = unique[0], unique[-1]
     if start == end:
-        return start.strftime("%Y/%m/%d")
+        return start.strftime("%Y.%m.%d")
+    if start.year == end.year and start.month == end.month:
+        return f"{start.strftime('%Y.%m.%d')}-{end.strftime('%d')}"
     if start.year == end.year:
-        return f"{start.strftime('%Y/%m/%d')} - {end.strftime('%m/%d')}"
-    return f"{start.strftime('%Y/%m/%d')} - {end.strftime('%Y/%m/%d')}"
+        return f"{start.strftime('%Y.%m.%d')}-{end.strftime('%m.%d')}"
+    return f"{start.strftime('%Y.%m.%d')}-{end.strftime('%Y.%m.%d')}"
 
 
 def format_highlight_title(
     clips: list[EDLClip],
     media_map: dict[str, MediaItem],
     fallback_title: str = "",
+    *,
+    date_label: str = "",
+    max_places: int = 5,
 ) -> str:
-    """Build deterministic clean area title (max 2 unique regions) as fallback when AI title is absent."""
+    """Build deterministic clean highlight title: '<date_label> <place1>．<place2>．...'."""
     places: list[str] = []
     for clip in clips:
         item = media_map.get(clip.media_id)
@@ -122,11 +127,19 @@ def format_highlight_title(
         )
         if lbl and lbl not in places:
             places.append(lbl)
-    if not places:
-        return str(fallback_title or "").strip()
-    if len(places) >= 2:
-        return f"{places[0]} · {places[-1]}"
-    return places[0]
+            if len(places) >= max_places:
+                break
+
+    clean_date = str(date_label or "").strip()
+    places_part = "．".join(places)
+    if clean_date and places_part:
+        return f"{clean_date} {places_part}"
+    if places_part:
+        return places_part
+    fb = str(fallback_title or "").strip()
+    if clean_date and fb and not fb.startswith(clean_date):
+        return f"{clean_date} {fb}"
+    return clean_date or fb
 
 
 _PLACEHOLDER_TITLES = {"旅遊精華", "旅程精華", "travel highlight", "daily highlight", "highlight"}
@@ -384,15 +397,18 @@ def _sanitize_edl(
 
     # Standalone story cards (quote wall and menu cards) are disabled.
     edl.story_cards = []
-    raw_ai_title = str(edl.title or "").strip()
-    if _is_valid_thematic_title(raw_ai_title):
-        edl.title = raw_ai_title
-    else:
-        edl.title = format_highlight_title(sanitized_clips, media_map, fallback_title=raw_ai_title)
     edl.subtitle = format_highlight_date_subtitle(
         sanitized_clips,
         media_map,
         fallback_subtitle=fallback_subtitle or edl.subtitle,
+    )
+    raw_ai_title = str(edl.title or "").strip()
+    fallback_title = raw_ai_title if _is_valid_thematic_title(raw_ai_title) else ""
+    edl.title = format_highlight_title(
+        sanitized_clips,
+        media_map,
+        fallback_title=fallback_title,
+        date_label=edl.subtitle,
     )
     edl.updated_story_summary = str(edl.updated_story_summary or "").strip()[:800]
 
@@ -780,7 +796,7 @@ class GeminiDirector(Director):
 3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，同一個大地區的素材請集中連貫安排，避免跨城市來回跳動；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 僅可填寫大區域地名或行程表主要景點名（嚴格參考 spot_name 或 location_clusters.place_name），且**必須強制使用台灣繁體中文（嚴禁英文、日文平假名／片假名或簡體中文；若原始資料為英文、日文或簡體中文請自動譯為自然繁體中文地名）**，嚴禁填入具體小店名、餐廳分類詞（如「專賣店」「咖啡廳」「烘焙甜點」）或「早餐時段」等時段名稱。
 4. 短片處理：若選中 type="video" 的素材，請優先採用 recommended_start_sec ～ recommended_end_sec（長度維持 3.0～6.0 秒；若該影片原長短於 3.0 秒，則設定 start_sec=0.0 至原片完整結尾，不強制延長或循環）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
-6. 主題式主標題與日期副標題：主標題 title 請撰寫自然、有畫面感的「地區＋主題」旅遊標題（例如「札幌・小樽美食散策」、「函館冬日溫泉旅記」，≤ 18 字），嚴禁將餐廳分類詞或具體小店名串接成標題；副標題 subtitle 請只填寫日期（例如「2026/12/12」或「2026/12/07 - 12/12」，參考 {subtitle}）。{scenic_instruction}{story_card_instruction}
+6. 簡潔日期地名標題：主標題 title 請一律採用「日期＋繁體中文地名清單」格式（例如「2026.12.18-19 香川．滿濃町．琴平町．觀音寺市」），不要加文藝形容詞（如「光影記」「散策」「旅記」）；副標題 subtitle 請只填寫日期（例如「2026.12.18」或「2026.12.18-19」，參考 {subtitle}）。{scenic_instruction}{story_card_instruction}
 9. 旅程記憶壓縮（updated_story_summary）：請結合【前情提要】與本集新發生的亮點（關鍵景點、吃過的餐廳美食、搞笑事件或任務冠軍），輸出更新後的「按日／按集條列式」繁體中文旅程記憶摘要（400～600 字以內，每集約 1～2 句精煉重點，供下一集延續敘事）。{memory_section}
 
 景點空間分群摘要 (JSON)：
