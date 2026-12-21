@@ -368,10 +368,7 @@ def _normalize_video_subclip_with_ffmpeg(
                 "20",
                 "-pix_fmt",
                 "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
+                "-an",
                 "-movflags",
                 "+faststart",
                 str(dst_path),
@@ -475,23 +472,15 @@ def _build_video_subclip(
     if norm_path is not None:
         # Register cleaner BEFORE VideoFileClip so reversed(cleanup_clips) closes clip before unlinking file
         cleanup_clips.append(_TempFileCleaner(norm_path))
-        try:
-            norm_clip = VideoFileClip(str(norm_path), audio=True)
-        except Exception:
-            norm_clip = VideoFileClip(str(norm_path), audio=False)
+        norm_clip = VideoFileClip(str(norm_path), audio=False)
         cleanup_clips.append(norm_clip)
         actual_dur = round(max(0.1, min(req_dur, float(norm_clip.duration or req_dur))), 3)
-        sub_norm = norm_clip.subclipped(0, actual_dur)
-        extracted_audio = _extract_duckable_audio(sub_norm, actual_dur, cleanup_clips)
-        clean_clip = sub_norm.without_audio().with_duration(actual_dur)
+        clean_clip = norm_clip.subclipped(0, actual_dur).without_audio().with_duration(actual_dur)
         cleanup_clips.append(clean_clip)
-        return clean_clip, extracted_audio
+        return clean_clip, None
 
     # Fallback path when ffmpeg is unavailable: frame each decoded frame via Pillow using actual frame shape
-    try:
-        raw = VideoFileClip(str(item.file_path), audio=True)
-    except Exception:
-        raw = VideoFileClip(str(item.file_path), audio=False)
+    raw = VideoFileClip(str(item.file_path), audio=False)
     cleanup_clips.append(raw)
     raw_dur = max(0.1, float(raw.duration or 0.1))
     start = max(0.0, min(edl_clip.start_sec, max(0.0, raw_dur - 0.5)))
@@ -499,9 +488,7 @@ def _build_video_subclip(
     if end <= start:
         start = 0.0
         end = raw_dur
-    sub = raw.subclipped(start, end)
-    extracted_audio = _extract_duckable_audio(sub, edl_clip.duration_sec, cleanup_clips)
-    sub = sub.without_audio()
+    sub = raw.subclipped(start, end).without_audio()
     actual_dur = round(max(0.1, float(sub.duration or edl_clip.duration_sec)), 3)
     sub = sub.with_duration(actual_dur)
 
@@ -513,7 +500,7 @@ def _build_video_subclip(
 
     safe_clip = VideoClip(make_safe_frame, duration=actual_dur)
     cleanup_clips.append(safe_clip)
-    return safe_clip, extracted_audio
+    return safe_clip, None
 
 
 def _wrap_text_lines(
@@ -2117,12 +2104,7 @@ def render_highlight_video(
             valid_clip_idx += 1
             feat = features_map.get(item.media_id)
             if item.media_type == "video":
-                clip, vid_audio = _build_video_subclip(item, edl_clip, target_w, target_h, cleanup_clips)
-                if vid_audio is not None:
-                    positioned_audio = vid_audio.with_start(current_time)
-                    cleanup_clips.append(positioned_audio)
-                    video_audio_tracks.append(positioned_audio)
-                    duck_intervals.append((current_time, current_time + float(vid_audio.duration)))
+                clip, _ = _build_video_subclip(item, edl_clip, target_w, target_h, cleanup_clips)
             else:
                 clip = _build_ken_burns_photo_clip(item, edl_clip, feat, target_w, target_h)
                 cleanup_clips.append(clip)
@@ -2290,17 +2272,8 @@ def render_highlight_video(
 
         audio_clip = None
         if audio_plan and audio_plan.music_path.exists():
-            bgm_audio = _prepare_bgm_audio(audio_plan, total_duration, cleanup_clips)
-            if video_audio_tracks:
-                ducked_bgm = _apply_bgm_ducking(bgm_audio, duck_intervals)
-                cleanup_clips.append(ducked_bgm)
-                audio_clip = CompositeAudioClip([ducked_bgm, *video_audio_tracks]).with_duration(total_duration)
-                cleanup_clips.append(audio_clip)
-            else:
-                audio_clip = bgm_audio
-        elif video_audio_tracks:
-            audio_clip = CompositeAudioClip(video_audio_tracks).with_duration(total_duration)
-            cleanup_clips.append(audio_clip)
+            # Always keep BGM at full volume without mixing or ducking for source video audio
+            audio_clip = _prepare_bgm_audio(audio_plan, total_duration, cleanup_clips)
 
         if audio_clip is not None:
             final_video = final_video.with_audio(audio_clip)

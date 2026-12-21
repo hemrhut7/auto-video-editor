@@ -116,3 +116,37 @@ def test_resolve_encode_settings_defaults_and_env_overrides(monkeypatch):
     cfg2 = _resolve_encode_settings()
     assert cfg2["preset"] == "faster"
     assert cfg2["threads"] == 4
+
+
+def test_video_subclip_mutes_source_audio_and_never_ducks_bgm(tmp_path: Path, monkeypatch):
+    import cv2
+    from auto_video_editor.models import EDLClip, MediaItem
+    from auto_video_editor.stages import renderer as renderer_mod
+
+    vid_path = tmp_path / "sample.mp4"
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (320, 240))
+    for i in range(30):
+        frame = np.full((240, 320, 3), (i * 5) % 255, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+    item = MediaItem(
+        media_id="v1",
+        file_path=vid_path,
+        media_type="video",
+        width=320,
+        height=240,
+        duration_sec=2.0,
+    )
+    edl_clip = EDLClip(media_id="v1", media_type="video", start_sec=0.0, end_sec=1.5, duration_sec=1.5)
+    cleanup: list = []
+    try:
+        clip, vid_audio = renderer_mod._build_video_subclip(item, edl_clip, 540, 960, cleanup)
+        assert vid_audio is None
+        assert clip.audio is None
+    finally:
+        for obj in reversed(cleanup):
+            try:
+                obj.close()
+            except Exception:
+                pass
