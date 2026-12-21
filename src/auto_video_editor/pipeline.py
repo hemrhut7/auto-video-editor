@@ -330,6 +330,130 @@ def _build_map_transitions(
     return candidates
 
 
+def _select_balanced_candidates_per_day(
+    deduped: list[MediaItem],
+    pool_size: int,
+    precomputed: dict,
+) -> list[MediaItem]:
+    """
+    Round-robin balanced per-day candidate selection before Cloud Vision / DecisionCurator
+    so every day of a multi-day trip recap gets fair representation.
+    """
+    if len(deduped) <= pool_size:
+        return list(deduped)
+    by_day: dict[str, list[MediaItem]] = {}
+    for m in deduped:
+        dk = m.captured_at.strftime("%Y-%m-%d") if m.captured_at is not None else "__unknown__"
+        by_day.setdefault(dk, []).append(m)
+
+    for dk in by_day:
+        by_day[dk].sort(
+            key=lambda m: (
+                1 if m.award_rank in (1, 2, 3) else 0,
+                1 if m.quote_text else 0,
+                1 if m.spot_name else 0,
+                precomputed.get(m.media_id, ("", 0.0))[1],
+            ),
+            reverse=True,
+        )
+
+    day_keys = sorted(by_day.keys())
+    picked: list[MediaItem] = []
+    cursor = {dk: 0 for dk in day_keys}
+    while len(picked) < pool_size:
+        progressed = False
+        for dk in day_keys:
+            if len(picked) >= pool_size:
+                break
+            idx = cursor[dk]
+            if idx < len(by_day[dk]):
+                picked.append(by_day[dk][idx])
+                cursor[dk] = idx + 1
+                progressed = True
+        if not progressed:
+            break
+
+    picked.sort(key=lambda m: m.captured_at.timestamp() if m.captured_at else 0.0)
+    return picked
+
+
+def _attach_photos_to_route_points(
+    route_points: list[dict[str, Any]],
+    media_items: list[MediaItem],
+    features_map: dict,
+    *,
+    max_photo_pins: int = 8,
+    max_match_km: float = 2.0,
+) -> list[dict[str, Any]]:
+    """
+    Enrich route_points with representative photo_path thumbnails for journey_map_recap outro.
+    Matches each stop by spot_name or nearest GPS (<= max_match_km), preferring highest-scored photos
+    and spacing up to max_photo_pins evenly across the itinerary.
+    """
+    if not route_points or not media_items:
+        return [dict(p) for p in route_points]
+
+    enriched = [dict(p) for p in route_points]
+    usable_media: list[tuple[float, MediaItem, Path]] = []
+    for item in media_items:
+        img_p = item.thumbnail_path or (item.file_path if item.media_type == "photo" else None)
+        if not img_p or not Path(img_p).is_file():
+            continue
+        feat = features_map.get(item.media_id)
+        score = float(
+            getattr(feat, "decision_score", None)
+            or getattr(feat, "overall_score", 0.0)
+            or 0.0
+        )
+        if item.award_rank in (1, 2, 3):
+            score += 0.3
+        usable_media.append((score, item, Path(img_p)))
+
+    if not usable_media:
+        return enriched
+
+    usable_media.sort(key=lambda x: x[0], reverse=True)
+    used_media_ids: set[str] = set()
+    matched_indices: list[tuple[int, str]] = []
+
+    for idx, pt in enumerate(enriched):
+        pt_lat = pt.get("lat")
+        pt_lng = pt.get("lng")
+        pt_name = str(pt.get("name") or "").strip()
+        best_path: Optional[str] = None
+        best_mid: Optional[str] = None
+        best_rank = (-1, -1.0)
+
+        for score, item, img_p in usable_media:
+            if item.media_id in used_media_ids:
+                continue
+            name_match = bool(pt_name and item.spot_name and (pt_name in item.spot_name or item.spot_name in pt_name))
+            dist_km: Optional[float] = None
+            if pt_lat is not None and pt_lng is not None and item.lat is not None and item.lng is not None:
+                dist_km = _haversine_km(float(pt_lat), float(pt_lng), float(item.lat), float(item.lng))
+            if not name_match and (dist_km is None or dist_km > max_match_km):
+                continue
+            rank = (1 if name_match else 0, score - (dist_km or 0.0) * 0.05)
+            if rank > best_rank:
+                best_rank = rank
+                best_path = str(img_p)
+                best_mid = item.media_id
+
+        if best_path and best_mid:
+            used_media_ids.add(best_mid)
+            matched_indices.append((idx, best_path))
+
+    # Evenly thin to max_photo_pins so start, middle, and end stops stay represented
+    if len(matched_indices) > max_photo_pins > 0:
+        step = (len(matched_indices) - 1) / max(1, max_photo_pins - 1)
+        picked_slots = sorted({int(round(i * step)) for i in range(max_photo_pins)})
+        matched_indices = [matched_indices[s] for s in picked_slots]
+
+    for idx, photo_path in matched_indices:
+        enriched[idx]["photo_path"] = photo_path
+    return enriched
+
+
 def _select_outro_wall_items(
     deduped: list[MediaItem],
     junk_items: list[MediaItem],
@@ -453,19 +577,24 @@ def run_pipeline(
         )
         pre_quotes_matched = attach_quotes_to_media(deduped, pre_features, quotes)
 
-        # Keep top candidate_pool_size items prioritizing quote matches & sharpness before Cloud Vision
+        # Keep top candidate_pool_size items prioritizing balanced per-day coverage (for trip_recap) or global score
         if len(deduped) > duration_plan.candidate_pool_size:
-            deduped_sorted = sorted(
-                deduped,
-                key=lambda m: (
-                    1 if m.quote_text else 0,
-                    1 if m.spot_name else 0,
-                    precomputed.get(m.media_id, ("", 0.0))[1],
-                ),
-                reverse=True,
-            )
-            candidates = deduped_sorted[: duration_plan.candidate_pool_size]
-            candidates.sort(key=lambda m: m.captured_at.timestamp() if m.captured_at else 0.0)
+            if config.balance_per_day:
+                candidates = _select_balanced_candidates_per_day(
+                    deduped, duration_plan.candidate_pool_size, precomputed
+                )
+            else:
+                deduped_sorted = sorted(
+                    deduped,
+                    key=lambda m: (
+                        1 if m.quote_text else 0,
+                        1 if m.spot_name else 0,
+                        precomputed.get(m.media_id, ("", 0.0))[1],
+                    ),
+                    reverse=True,
+                )
+                candidates = deduped_sorted[: duration_plan.candidate_pool_size]
+                candidates.sort(key=lambda m: m.captured_at.timestamp() if m.captured_at else 0.0)
         else:
             candidates = deduped
 
@@ -693,6 +822,15 @@ def run_pipeline(
             has_map_route=len(effective_route_points) >= 2,
         )
 
+        # Attach representative stop photos onto route points when rendering journey_map_recap
+        if outro_style_used == "journey_map_recap" and effective_route_points:
+            effective_route_points = _attach_photos_to_route_points(
+                effective_route_points,
+                candidates,
+                features_map,
+                max_photo_pins=8,
+            )
+
         # Final safeguard: guarantee all rendered landmarks, map transitions & outro route names are Traditional Chinese
         translated_map = enforce_traditional_chinese_labels(
             edl=edl,
@@ -725,6 +863,7 @@ def run_pipeline(
             map_tile_source=config.map_tile_source,
             map_tile_cache_dir=config.workspace_tmp_dir / "map_tiles",
             outro_wall_items=outro_wall_items,
+            outro_wall_duration_sec=config.outro_duration_sec,
             outro_style=outro_style_used,
             outro_route_points=effective_route_points,
         )

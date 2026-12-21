@@ -678,3 +678,161 @@ def test_firebase_media_source_drops_hotel_gps_and_infers_spot_by_capture_time(t
     # Delayed quote photo taken at 19:00 (no nearby anchor) drops hotel GPS and stays None (no false hotel label)
     q_night = by_sp["trips/t1/media/quotes/night_unrelated.jpg"]
     assert q_night.lat is None and q_night.lng is None
+
+
+def test_trip_recap_guardrails_isolation_disqualified_filter_and_per_day_balance(tmp_path: Path):
+    from datetime import datetime
+    from auto_video_editor.cloud_run import resolve_cloud_run_dates
+    from auto_video_editor.models import MediaItem, PipelineReport, VisionFeatures
+    from auto_video_editor.pipeline import _attach_photos_to_route_points, _select_balanced_candidates_per_day
+    from auto_video_editor.stages.firebase_source import (
+        HIGHLIGHT_STATE_DOC_ID,
+        TRIP_RECAP_DOC_ID,
+        _collect_trip_highlight_inputs,
+        load_highlight_state,
+        publish_highlight_result,
+    )
+    from auto_video_editor.stages.renderer import _make_map_photo_pin_rgba
+
+    # 1. resolve_cloud_run_dates must NOT inject 'trip_recap' into covered_dates
+    primary, covered = resolve_cloud_run_dates(
+        db=MagicMock(),
+        trip_id="takamatsu-2026",
+        target_date_env="trip_recap",
+        target_dates_env="2026-12-16,2026-12-17,2026-12-18",
+        highlight_mode="trip_recap",
+    )
+    assert primary == "trip_recap"
+    assert covered == ["2026-12-16", "2026-12-17", "2026-12-18"]
+
+    # 2. _collect_trip_highlight_inputs must exclude disqualified, isTestMission, and deleted quotes
+    quotes_docs = [
+        {"id": "q1", "date": "2026-12-16", "media": [{"storagePath": "trips/t/q1.jpg"}]},
+        {"id": "q_del", "date": "2026-12-16", "deleted": True, "media": [{"storagePath": "trips/t/q_del.jpg"}]},
+    ]
+    missions_docs = [
+        {
+            "id": "m1",
+            "dateKey": "2026-12-17",
+            "submissions": [
+                {"storagePath": "trips/t/m_ok.jpg", "author": "A"},
+                {"storagePath": "trips/t/m_disq.jpg", "author": "B", "disqualified": True},
+            ],
+        },
+        {
+            "id": "m_test",
+            "dateKey": "2026-12-17",
+            "isTestMission": True,
+            "submissions": [{"storagePath": "trips/t/m_test.jpg", "author": "C"}],
+        },
+    ]
+    entries, _, _ = _collect_trip_highlight_inputs(
+        quotes_docs=quotes_docs,
+        missions_docs=missions_docs,
+        menus_docs=[],
+        date_keys={"2026-12-16", "2026-12-17"},
+        exclude_consumed=False,
+    )
+    assert [e["storage_path"] for e in entries] == ["trips/t/q1.jpg", "trips/t/m_ok.jpg"]
+
+    # 3. publish_highlight_result(kind='trip_recap') must NOT mark daily docs as 'merged' or mutate '_state'
+    fake_docs = {
+        "2026-12-16": {"dateKey": "2026-12-16", "status": "ready", "title": "2026.12.16 高松"},
+        "2026-12-17": {"dateKey": "2026-12-17", "status": "ready", "title": "2026.12.17 小豆島"},
+        HIGHLIGHT_STATE_DOC_ID: {
+            "consumedStoragePaths": ["trips/t/q1.jpg"],
+            "pastTitles": ["2026.12.16 高松"],
+        },
+    }
+
+    class _Snap:
+        def __init__(self, doc_id, data):
+            self.id = doc_id
+            self._data = data
+            self.exists = data is not None
+
+        def to_dict(self):
+            return self._data
+
+    class _DocRef:
+        def __init__(self, doc_id):
+            self._id = doc_id
+
+        def get(self):
+            return _Snap(self._id, fake_docs.get(self._id))
+
+        def set(self, payload, merge=True):
+            fake_docs[self._id] = {**fake_docs.get(self._id, {}), **payload} if merge else payload
+
+    class _Col:
+        def document(self, doc_id):
+            return _DocRef(doc_id)
+
+        def stream(self):
+            return [_Snap(k, v) for k, v in fake_docs.items()]
+
+    db = MagicMock()
+    db.collection.return_value.document.return_value.collection.return_value = _Col()
+
+    vid = tmp_path / "recap.mp4"
+    vid.write_bytes(b"mp4")
+    res = publish_highlight_result(
+        db=db,
+        storage_client=MagicMock(),
+        bucket_name="b",
+        trip_id="t",
+        target_date=TRIP_RECAP_DOC_ID,
+        covered_dates=["2026-12-16", "2026-12-17"],
+        report=PipelineReport(
+            status="rendered",
+            output_video_path=vid,
+            actual_duration_sec=75.0,
+            target_duration_sec=75.0,
+            selected_clip_count=20,
+            title="2026.12.16-17 高松．小豆島",
+            subtitle="2026.12.16-17",
+            outro_style_used="journey_map_recap",
+            selected_storage_paths=["trips/t/recap_only.jpg"],
+        ),
+        title="2026.12.16-17 高松．小豆島",
+        subtitle="2026.12.16-17",
+        kind="trip_recap",
+        scanned_storage_paths=["trips/t/recap_only.jpg"],
+    )
+    assert res["kind"] == "trip_recap"
+    assert fake_docs["2026-12-16"]["status"] == "ready"
+    assert fake_docs["2026-12-17"]["status"] == "ready"
+    assert fake_docs[HIGHLIGHT_STATE_DOC_ID]["consumedStoragePaths"] == ["trips/t/q1.jpg"]
+
+    # load_highlight_state must ignore trip_recap doc
+    st = load_highlight_state(db, "t")
+    assert "trips/t/recap_only.jpg" not in st["consumedStoragePaths"]
+
+    # 4. Balanced per-day candidate selection + route photo attachment + rounded photo pin
+    from PIL import Image
+    img = tmp_path / "thumb.jpg"
+    Image.new("RGB", (200, 150), (40, 120, 200)).save(img)
+    deduped = [
+        MediaItem(media_id=f"d1_{i}", file_path=img, thumbnail_path=img, media_type="photo", width=200, height=150, captured_at=datetime(2026, 12, 16, 9 + i, 0), lat=34.33, lng=134.04, spot_name="栗林公園")
+        for i in range(6)
+    ] + [
+        MediaItem(media_id=f"d2_{i}", file_path=img, thumbnail_path=img, media_type="photo", width=200, height=150, captured_at=datetime(2026, 12, 17, 9 + i, 0), lat=34.48, lng=134.19, spot_name="天使之路")
+        for i in range(2)
+    ]
+    balanced = _select_balanced_candidates_per_day(deduped, 4, {})
+    assert sum(1 for m in balanced if m.media_id.startswith("d1_")) == 2
+    assert sum(1 for m in balanced if m.media_id.startswith("d2_")) == 2
+
+    feats = {m.media_id: VisionFeatures(media_id=m.media_id, overall_score=0.8) for m in balanced}
+    enriched = _attach_photos_to_route_points(
+        [
+            {"name": "栗林公園", "lat": 34.33, "lng": 134.04},
+            {"name": "天使之路", "lat": 34.48, "lng": 134.19},
+        ],
+        balanced,
+        feats,
+    )
+    assert enriched[0].get("photo_path") == str(img)
+    assert enriched[1].get("photo_path") == str(img)
+    pin_rgba = _make_map_photo_pin_rgba(img, size=80)
+    assert pin_rgba is not None and pin_rgba.mode == "RGBA"

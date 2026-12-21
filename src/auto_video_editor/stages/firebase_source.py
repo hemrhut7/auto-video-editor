@@ -11,8 +11,10 @@ from .geo_context import infer_locations_by_capture_time, sanitize_location_labe
 from .loader import LocalFolderSource, MediaSource
 
 HIGHLIGHT_STATE_DOC_ID = "_state"
+TRIP_RECAP_DOC_ID = "trip_recap"
 MAX_TRIP_STORY_SUMMARY_CHARS = 800
 MAX_PAST_TITLES = 15
+_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm"}
 STALE_DEVICE_UPLOAD_DELAY_SEC = 1800.0
 
 
@@ -165,6 +167,8 @@ def _collect_trip_highlight_inputs(
     seen_paths: set[str] = set()
 
     for q in quotes_docs:
+        if q.get("deleted"):
+            continue
         dk = _extract_date_key(q)
         if not _matches_date_scope(dk, date_keys, incremental=incremental, upper_bound_date=upper_bound_date):
             continue
@@ -194,6 +198,8 @@ def _collect_trip_highlight_inputs(
                     "coord_source": str(q.get("coordSource") or "").strip().lower(),
                     "is_anonymous": is_anon,
                     "created_at_ms": q.get("createdAtMs") if isinstance(q.get("createdAtMs"), (int, float)) else None,
+                    "date_key": dk,
+                    "has_quote": bool(text),
                 }
             )
 
@@ -213,13 +219,15 @@ def _collect_trip_highlight_inputs(
             )
 
     for ms in missions_docs:
+        if ms.get("isTestMission"):
+            continue
         dk = _extract_date_key(ms)
         if not _matches_date_scope(dk, date_keys, incremental=incremental, upper_bound_date=upper_bound_date):
             continue
         spot_name = sanitize_location_label(ms.get("spotName")) or ""
         award_map = _extract_mission_award_map(ms)
         for sub in ms.get("submissions") or []:
-            if not isinstance(sub, dict):
+            if not isinstance(sub, dict) or sub.get("disqualified"):
                 continue
             sp = str(sub.get("storagePath") or "").strip()
             if not sp or sp in seen_paths or (effective_exclude and sp in consumed_paths):
@@ -242,6 +250,7 @@ def _collect_trip_highlight_inputs(
                     "award_title": sub_award,
                     "award_rank": sub_rank,
                     "created_at_ms": sub.get("createdAtMs") or ms.get("createdAtMs") or ms.get("startsAt"),
+                    "date_key": dk,
                 }
             )
 
@@ -414,9 +423,11 @@ def load_highlight_state(db: Any, trip_id: str, exclude_date_key: str = "") -> d
     try:
         for doc in col.stream():
             doc_id = str(getattr(doc, "id", "") or "")
-            if not doc_id or doc_id == HIGHLIGHT_STATE_DOC_ID or (exclude_date_key and doc_id == exclude_date_key):
+            if not doc_id or doc_id in (HIGHLIGHT_STATE_DOC_ID, TRIP_RECAP_DOC_ID) or (exclude_date_key and doc_id == exclude_date_key):
                 continue
             doc_data = doc.to_dict() or {}
+            if doc_data.get("kind") == "trip_recap":
+                continue
             doc_dk = str(doc_data.get("dateKey") or doc_id).strip()
             if exclude_date_key and doc_dk == exclude_date_key:
                 continue
@@ -461,6 +472,8 @@ class FirebaseMediaSource(MediaSource):
         consumed_menu_ids: Optional[set[str]] = None,
         exclude_consumed: Optional[bool] = None,
         tz_offset_hours: float = 9.0,
+        highlight_mode: str = "daily",
+        max_per_day_downloads: Optional[int] = None,
     ) -> None:
         self.trip_id = trip_id
         self.target_dates = [d.strip() for d in target_dates if d.strip()]
@@ -469,6 +482,8 @@ class FirebaseMediaSource(MediaSource):
         self._storage = storage_client
         self.max_workers = max_workers
         self.tz_offset_hours = float(tz_offset_hours)
+        self.highlight_mode = str(highlight_mode or "daily").strip().lower()
+        self.max_per_day_downloads = max_per_day_downloads
         self.incremental = incremental
         self.exclude_consumed = incremental if exclude_consumed is None else bool(exclude_consumed)
         self.upper_bound_date = upper_bound_date or (self.target_dates[-1] if self.target_dates else "")
@@ -516,6 +531,9 @@ class FirebaseMediaSource(MediaSource):
         )
         self.extracted_quotes = quotes
         self.extracted_menus = menus
+        if self.highlight_mode == "trip_recap" or (self.max_per_day_downloads and self.max_per_day_downloads > 0):
+            per_day_cap = int(self.max_per_day_downloads or 18)
+            entries = _select_balanced_entries_per_day(entries, max_per_day=per_day_cap, max_videos_per_day=4)
         self.scanned_storage_paths = [e["storage_path"] for e in entries if e.get("storage_path")]
         self.scanned_quote_ids = [q.id for q in quotes if q.id]
         self.scanned_menu_ids = [m.id for m in menus if m.id]
@@ -572,6 +590,62 @@ class FirebaseMediaSource(MediaSource):
         return items
 
 
+def _select_balanced_entries_per_day(
+    entries: list[dict[str, Any]],
+    *,
+    max_per_day: int = 18,
+    max_videos_per_day: int = 4,
+) -> list[dict[str, Any]]:
+    """
+    Pre-select a balanced per-day subset of Firestore media entries before GCS download
+    so full-trip recaps stay within Cloud Run /tmp (tmpfs) memory limits while preserving every day.
+    Prioritizes mission award winners, quote-attached media, and evenly distributed items.
+    """
+    if not entries or max_per_day <= 0:
+        return list(entries)
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        dk = str(entry.get("date_key") or "__unknown__").strip() or "__unknown__"
+        by_day.setdefault(dk, []).append(entry)
+
+    selected: list[dict[str, Any]] = []
+    for dk in sorted(by_day.keys()):
+        day_items = list(by_day[dk])
+        if len(day_items) <= max_per_day:
+            vids = 0
+            for e in day_items:
+                is_vid = Path(str(e.get("storage_path") or "")).suffix.lower() in _VIDEO_EXTS
+                if is_vid:
+                    if vids >= max_videos_per_day:
+                        continue
+                    vids += 1
+                selected.append(e)
+            continue
+
+        day_items.sort(
+            key=lambda e: (
+                1 if e.get("award_rank") in (1, 2, 3) else 0,
+                1 if e.get("has_quote") else 0,
+                1 if e.get("spot_name") else 0,
+                -(float(e.get("created_at_ms") or 0.0)),
+            ),
+            reverse=True,
+        )
+        picked_day: list[dict[str, Any]] = []
+        vids = 0
+        for e in day_items:
+            if len(picked_day) >= max_per_day:
+                break
+            is_vid = Path(str(e.get("storage_path") or "")).suffix.lower() in _VIDEO_EXTS
+            if is_vid:
+                if vids >= max_videos_per_day:
+                    continue
+                vids += 1
+            picked_day.append(e)
+        selected.extend(picked_day)
+    return selected
+
+
 def resolve_pending_dates(
     db: Any,
     trip_id: str,
@@ -581,9 +655,12 @@ def resolve_pending_dates(
     col = db.collection("trips").document(trip_id).collection("dailyHighlights")
     pending: set[str] = {target_date}
     for doc in col.stream():
-        if getattr(doc, "id", "") == HIGHLIGHT_STATE_DOC_ID:
+        doc_id = str(getattr(doc, "id", "") or "")
+        if doc_id in (HIGHLIGHT_STATE_DOC_ID, TRIP_RECAP_DOC_ID):
             continue
         data = doc.to_dict() or {}
+        if data.get("kind") == "trip_recap":
+            continue
         if data.get("status") == "deferred":
             dk = str(data.get("dateKey") or doc.id).strip()
             if dk and dk <= target_date:
@@ -602,6 +679,7 @@ def publish_highlight_result(
     title: str,
     subtitle: str,
     *,
+    kind: str = "daily",
     scanned_storage_paths: Optional[list[str]] = None,
     scanned_quote_ids: Optional[list[str]] = None,
     scanned_menu_ids: Optional[list[str]] = None,
@@ -610,13 +688,17 @@ def publish_highlight_result(
     Stage 6: Upload rendered highlight video to trips/{tripId}/highlights/{target_date}.mp4
     over GCP internal network and write /trips/{tripId}/dailyHighlights/{target_date}.
     If deferred, record status='deferred' without uploading a video.
+    When kind == 'trip_recap', never overwrites daily highlights to 'merged' and never pollutes '_state'.
     """
     highlights_col = db.collection("trips").document(trip_id).collection("dailyHighlights")
     now_ms = int(time.time() * 1000)
+    is_recap = (str(kind or "daily").strip().lower() == "trip_recap") or (target_date == TRIP_RECAP_DOC_ID)
+    effective_kind = "trip_recap" if is_recap else "daily"
 
     if report.status == "deferred" or not report.output_video_path:
         doc_payload = {
             "dateKey": target_date,
+            "kind": effective_kind,
             "coveredDates": covered_dates,
             "status": "deferred",
             "deferReason": report.defer_reason,
@@ -637,6 +719,7 @@ def publish_highlight_result(
     final_subtitle = (report.subtitle or "").strip() or subtitle
     doc_payload = {
         "dateKey": target_date,
+        "kind": effective_kind,
         "coveredDates": covered_dates,
         "status": "ready",
         "title": final_title,
@@ -658,6 +741,9 @@ def publish_highlight_result(
         "updatedAtMs": now_ms,
     }
     highlights_col.document(target_date).set(doc_payload, merge=True)
+
+    if is_recap:
+        return doc_payload
 
     # Mark previously deferred dates as merged into this highlight
     for prev_date in covered_dates:

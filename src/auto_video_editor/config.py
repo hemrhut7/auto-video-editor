@@ -88,7 +88,10 @@ class PipelineConfig:
     menus_file: Optional[Path] = None
     spots_file: Optional[Path] = None
     trip_story_summary: str = ""
+    highlight_mode: Literal["daily", "trip_recap"] = "daily"
+    balance_per_day: bool = False
     outro_style: str = ""
+    outro_duration_sec: float = 4.0
     used_outro_styles: list[str] = field(default_factory=list)
     outro_route_points: list[dict] = field(default_factory=list)
     past_titles: list[str] = field(default_factory=list)

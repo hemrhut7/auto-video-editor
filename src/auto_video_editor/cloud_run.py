@@ -11,6 +11,7 @@ from .config import PipelineConfig
 from .pipeline import run_pipeline
 from .stages.director import format_date_range_label
 from .stages.firebase_source import (
+    TRIP_RECAP_DOC_ID,
     FirebaseMediaSource,
     extract_route_points_for_dates,
     load_highlight_state,
@@ -20,25 +21,41 @@ from .stages.firebase_source import (
 )
 
 
+def _is_iso_date(val: str) -> bool:
+    try:
+        date.fromisoformat(str(val).strip())
+        return True
+    except ValueError:
+        return False
+
+
 def resolve_cloud_run_dates(
     db: object,
     trip_id: str,
     target_date_env: str = "",
     target_dates_env: str = "",
+    highlight_mode: str = "daily",
 ) -> tuple[str, list[str]]:
     """
     Resolve (primary_target_date, covered_dates) for a Cloud Run Job execution.
     When TARGET_DATES (comma-separated YYYY-MM-DD) is provided, use those explicit dates
     directly; otherwise fall back to TARGET_DATE + any prior deferred dates.
+    For trip_recap (non-YYYY-MM-DD primary_date), never inject 'trip_recap' into covered_dates.
     """
     explicit_dates = sorted({d.strip() for d in target_dates_env.split(",") if d.strip()})
     clean_target = target_date_env.strip()
+    is_recap = str(highlight_mode or "daily").strip().lower() == "trip_recap" or clean_target == TRIP_RECAP_DOC_ID
     if explicit_dates:
-        primary_date = clean_target or explicit_dates[-1]
-        covered_dates = sorted(set(explicit_dates) | {primary_date})
+        primary_date = clean_target or (TRIP_RECAP_DOC_ID if is_recap else explicit_dates[-1])
+        if is_recap or not _is_iso_date(primary_date):
+            covered_dates = explicit_dates
+        else:
+            covered_dates = sorted(set(explicit_dates) | {primary_date})
         return primary_date, covered_dates
 
-    primary_date = clean_target or datetime.now().strftime("%Y-%m-%d")
+    primary_date = clean_target or (TRIP_RECAP_DOC_ID if is_recap else datetime.now().strftime("%Y-%m-%d"))
+    if is_recap:
+        return primary_date, []
     covered_dates = resolve_pending_dates(db, trip_id, primary_date)
     return primary_date, covered_dates
 
@@ -49,6 +66,10 @@ def main() -> int:
     bucket_name = os.environ.get("GCS_BUCKET", "").strip()
     target_date_env = os.environ.get("TARGET_DATE", "").strip()
     target_dates_env = os.environ.get("TARGET_DATES", "").strip()
+    highlight_mode = os.environ.get("HIGHLIGHT_MODE", "daily").strip().lower()
+    if target_date_env == TRIP_RECAP_DOC_ID:
+        highlight_mode = "trip_recap"
+    is_recap = highlight_mode == "trip_recap"
 
     if not trip_id or not bucket_name:
         print("[ERROR] TRIP_ID and GCS_BUCKET environment variables are required.", file=sys.stderr)
@@ -64,9 +85,10 @@ def main() -> int:
         trip_id=trip_id,
         target_date_env=target_date_env,
         target_dates_env=target_dates_env,
+        highlight_mode=highlight_mode,
     )
-    force_reinclude = os.environ.get("FORCE_REINCLUDE", "").strip().lower() in ("1", "true", "yes")
-    use_incremental = (not target_dates_env.strip()) and (not force_reinclude)
+    force_reinclude = is_recap or os.environ.get("FORCE_REINCLUDE", "").strip().lower() in ("1", "true", "yes")
+    use_incremental = (not target_dates_env.strip()) and (not force_reinclude) and (not is_recap)
     exclude_consumed = not force_reinclude
     highlight_state = load_highlight_state(db, trip_id, exclude_date_key=target_date)
 
@@ -110,6 +132,7 @@ def main() -> int:
             consumed_menu_ids=set(highlight_state["consumedMenuIds"]),
             exclude_consumed=exclude_consumed,
             tz_offset_hours=float(visual_cfg.get("tz_offset_hours", 9.0)),
+            highlight_mode=highlight_mode,
         )
 
         outro_route_points = extract_route_points_for_dates(
@@ -120,7 +143,10 @@ def main() -> int:
         config = PipelineConfig(
             input_dir=tmp_path,
             output_dir=output_dir,
-            target_duration_sec=None,  # Auto 30/60/90s or defer (<15)
+            target_duration_sec=None,  # Auto 30/60/90s or defer (<15); trip_recap uses 60-90s & min 3 assets
+            min_assets_30s=3 if is_recap else 15,
+            min_dynamic_duration_sec=60.0 if is_recap else 25.0,
+            max_dynamic_duration_sec=90.0 if is_recap else 95.0,
             pace=os.environ.get("PACE", "balanced"),  # type: ignore[arg-type]
             title=title,
             subtitle=subtitle,
@@ -132,9 +158,12 @@ def main() -> int:
             quotes_file=quotes_file,
             menus_file=menus_file,
             trip_story_summary=highlight_state["tripStorySummary"],
+            highlight_mode="trip_recap" if is_recap else "daily",
+            balance_per_day=is_recap,
             past_titles=highlight_state["pastTitles"],
-            outro_style=os.environ.get("OUTRO_STYLE", "").strip(),
-            used_outro_styles=list(highlight_state.get("usedOutroStyles") or []),
+            outro_style=("journey_map_recap" if is_recap else os.environ.get("OUTRO_STYLE", "").strip()),
+            outro_duration_sec=5.5 if is_recap else 4.0,
+            used_outro_styles=[] if is_recap else list(highlight_state.get("usedOutroStyles") or []),
             outro_route_points=outro_route_points,
             theme_primary_color=visual_cfg["theme_primary_color"],
             theme_bg_color=visual_cfg["theme_bg_color"],
@@ -174,6 +203,7 @@ def main() -> int:
             report=report,
             title=title,
             subtitle=subtitle,
+            kind="trip_recap" if is_recap else "daily",
             scanned_storage_paths=source.scanned_storage_paths,
             scanned_quote_ids=source.scanned_quote_ids,
             scanned_menu_ids=source.scanned_menu_ids,

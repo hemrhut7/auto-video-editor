@@ -1818,6 +1818,36 @@ def _make_filmstrip_roll_outro_clip(
     return VideoClip(make_frame, duration=duration)
 
 
+def _make_map_photo_pin_rgba(photo_path: Path, size: int = 92) -> Optional[Image.Image]:
+    """Pre-render a crisp rounded square photo thumbnail with white border and subtle shadow for map pins."""
+    try:
+        with Image.open(photo_path) as raw:
+            im = ImageOps.exif_transpose(raw).convert("RGB")
+            sq = ImageOps.fit(im, (size, size), method=Image.Resampling.LANCZOS)
+    except Exception:
+        return None
+    border = 4
+    pad = 4
+    total = size + border * 2 + pad * 2
+    card = Image.new("RGBA", (total, total), (0, 0, 0, 0))
+    d = ImageDraw.Draw(card)
+    # Soft drop shadow + white rounded frame
+    d.rounded_rectangle(
+        [(pad + 2, pad + 3), (pad + size + border * 2 + 2, pad + size + border * 2 + 3)],
+        radius=14,
+        fill=(12, 16, 24, 140),
+    )
+    d.rounded_rectangle(
+        [(pad, pad), (pad + size + border * 2, pad + size + border * 2)],
+        radius=14,
+        fill=(255, 255, 255, 245),
+    )
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([(0, 0), (size - 1, size - 1)], radius=10, fill=255)
+    card.paste(sq, (pad + border, pad + border), mask)
+    return card
+
+
 def _make_journey_map_recap_outro_clip(
     center_frame_rgb: np.ndarray,
     route_points: list[dict],
@@ -1855,6 +1885,16 @@ def _make_journey_map_recap_outro_clip(
     bgm_rgb = bgm_rgba[:, :, :3].astype(np.float32) if bgm_rgba is not None else None
     bgm_a_base = (bgm_rgba[:, :, 3:4].astype(np.float32) / 255.0) if bgm_rgba is not None else None
 
+    # Pre-render rounded white-bordered photo thumbnails ONCE outside make_frame (fast 30fps compositing)
+    photo_thumb_size = max(72, int(round(base_w * 0.068)))
+    pre_rendered_photos: dict[int, Image.Image] = {}
+    for idx, pt in enumerate(route_points):
+        p_raw = pt.get("photo_path")
+        if p_raw and Path(str(p_raw)).is_file():
+            pin_img = _make_map_photo_pin_rgba(Path(str(p_raw)), size=photo_thumb_size)
+            if pin_img is not None:
+                pre_rendered_photos[idx] = pin_img
+
     # Compute overall bounding center for full zoom-out view
     xs = [p[0] for p in proj_pts]
     ys = [p[1] for p in proj_pts]
@@ -1863,11 +1903,13 @@ def _make_journey_map_recap_outro_clip(
     start_cx, start_cy = proj_pts[0]
 
     n_segs = max(1, len(proj_pts) - 1)
+    draw_span = max(1.2, float(duration) - 1.5)
+    zoom_span = max(1.4, float(duration) - 1.3)
 
     def make_frame(t: float) -> np.ndarray:
         t_c = max(0.0, min(duration, float(t)))
-        # Progressive route drawing from t=0.4s to t=2.4s
-        route_p = _ease_in_out_cubic((t_c - 0.4) / 2.0)
+        # Progressive route drawing scaled proportionally to outro duration
+        route_p = _ease_in_out_cubic((t_c - 0.35) / draw_span)
         canvas = map_base.copy()
         draw = ImageDraw.Draw(canvas, "RGBA")
 
@@ -1886,7 +1928,7 @@ def _make_journey_map_recap_outro_clip(
             draw.line(drawn_pts, fill=(16, 22, 32, 165), width=14, joint="curve")
             draw.line(drawn_pts, fill=pal["accent_rgba"], width=8, joint="curve")
 
-        # Draw lit stop markers & non-overlapping labels
+        # Draw lit stop markers, non-overlapping photo thumbnails & labels
         reached_count = min(len(proj_pts), full_segs + 1 + (1 if route_p >= 0.99 else 0))
         placed_boxes: list[tuple[int, int, int, int]] = []
         for idx in range(reached_count):
@@ -1894,12 +1936,36 @@ def _make_journey_map_recap_outro_clip(
             r = 12 if idx in (0, len(proj_pts) - 1) else 9
             draw.ellipse([(px - r - 3, py - r - 3), (px + r + 3, py + r + 3)], fill=(18, 22, 30, 220))
             draw.ellipse([(px - r, py - r), (px + r, py + r)], fill=pal["accent_rgba"], outline=(255, 255, 255, 240), width=2)
+
+            # Place pre-rendered photo thumbnail near stop pin without overlapping prior cards/labels
+            pin_photo = pre_rendered_photos.get(idx)
+            if pin_photo is not None:
+                pw, ph = pin_photo.size
+                offsets = [
+                    (int(px - pw // 2), int(py - r - ph - 6)),
+                    (int(px + r + 8), int(py - ph // 2)),
+                    (int(px - r - pw - 8), int(py - ph // 2)),
+                    (int(px - pw // 2), int(py + r + 8)),
+                ]
+                for tx0, ty0 in offsets:
+                    tx1, ty1 = tx0 + pw, ty0 + ph
+                    if tx0 < 12 or ty0 < 12 or tx1 > base_w - 12 or ty1 > base_h - 12:
+                        continue
+                    overlaps_photo = any(
+                        not (tx1 < ob[0] or tx0 > ob[2] or ty1 < ob[1] or ty0 > ob[3])
+                        for ob in placed_boxes
+                    )
+                    if not overlaps_photo:
+                        placed_boxes.append((tx0, ty0, tx1, ty1))
+                        canvas.paste(pin_photo, (tx0, ty0), pin_photo)
+                        break
+
             lbl = names[idx]
             if lbl:
                 tb = draw.textbbox((0, 0), lbl, font=pin_font)
                 tw, th = tb[2] - tb[0], tb[3] - tb[1]
                 bx0 = int(px - tw / 2 - 10)
-                by0 = int(py - r - th - 18)
+                by0 = int(py + r + 8) if pin_photo is not None else int(py - r - th - 18)
                 bx1 = bx0 + tw + 20
                 by1 = by0 + th + 10
                 overlaps = any(
@@ -1911,8 +1977,8 @@ def _make_journey_map_recap_outro_clip(
                     draw.rounded_rectangle([(bx0, by0), (bx1, by1)], radius=10, fill=(14, 18, 26, 200))
                     draw.text((bx0 + 10, by0 + 4), lbl, font=pin_font, fill=(255, 255, 255, 240))
 
-        # Smooth zoom-in (1.28x at start stop) -> zoom-out (1.0x full day overview)
-        z_p = _ease_in_out_cubic((t_c - 0.35) / 2.25)
+        # Smooth zoom-in (1.28x at start stop) -> zoom-out (1.0x full trip overview)
+        z_p = _ease_in_out_cubic((t_c - 0.30) / zoom_span)
         zoom = 1.28 - 0.28 * z_p
         cur_cx = start_cx + (all_cx - start_cx) * z_p
         cur_cy = start_cy + (all_cy - start_cy) * z_p
