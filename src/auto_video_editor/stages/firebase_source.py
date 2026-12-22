@@ -189,15 +189,25 @@ def _collect_trip_highlight_inputs(
             seen_paths.add(sp)
             local_name = Path(sp).name
             attached_filenames.append(local_name)
+            m_lat = m.get("lat") if isinstance(m.get("lat"), (int, float)) else lat
+            m_lng = m.get("lng") if isinstance(m.get("lng"), (int, float)) else lng
+            m_coord_src = str(m.get("coordSource") or q.get("coordSource") or "").strip().lower()
+            m_place = sanitize_location_label(m.get("placeName"))
+            m_ts = (
+                m.get("capturedAtMs")
+                if isinstance(m.get("capturedAtMs"), (int, float))
+                else (q.get("createdAtMs") if isinstance(q.get("createdAtMs"), (int, float)) else None)
+            )
             media_entries.append(
                 {
                     "storage_path": sp,
                     "uploader": "Traveler" if is_anon else (speaker or "Traveler"),
-                    "lat": lat,
-                    "lng": lng,
-                    "coord_source": str(q.get("coordSource") or "").strip().lower(),
+                    "lat": m_lat,
+                    "lng": m_lng,
+                    "coord_source": m_coord_src,
+                    "spot_name": m_place or None,
                     "is_anonymous": is_anon,
-                    "created_at_ms": q.get("createdAtMs") if isinstance(q.get("createdAtMs"), (int, float)) else None,
+                    "created_at_ms": m_ts,
                     "date_key": dk,
                     "has_quote": bool(text),
                 }
@@ -238,18 +248,22 @@ def _collect_trip_highlight_inputs(
             sub_award = str(sub.get("aiAwardTitle") or "").strip() or None
             if not sub_award and uploader in award_map:
                 sub_rank, sub_award = award_map[uploader]
+            sub_coord_src = str(sub.get("coordSource") or "").strip().lower()
+            sub_place = sanitize_location_label(sub.get("placeName")) or (
+                spot_name if sub_coord_src in ("mission_spot", "simulated_gps") else ""
+            )
             media_entries.append(
                 {
                     "storage_path": sp,
                     "uploader": uploader,
                     "lat": sub.get("lat") if isinstance(sub.get("lat"), (int, float)) else None,
                     "lng": sub.get("lng") if isinstance(sub.get("lng"), (int, float)) else None,
-                    "coord_source": str(sub.get("coordSource") or "").strip().lower(),
-                    "spot_name": spot_name or None,
+                    "coord_source": sub_coord_src,
+                    "spot_name": sub_place or None,
                     "is_anonymous": False,
                     "award_title": sub_award,
                     "award_rank": sub_rank,
-                    "created_at_ms": sub.get("createdAtMs") or ms.get("createdAtMs") or ms.get("startsAt"),
+                    "created_at_ms": sub.get("capturedAtMs") or sub.get("createdAtMs") or ms.get("createdAtMs") or ms.get("startsAt"),
                     "date_key": dk,
                 }
             )
