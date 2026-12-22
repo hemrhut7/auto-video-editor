@@ -836,3 +836,70 @@ def test_trip_recap_guardrails_isolation_disqualified_filter_and_per_day_balance
     assert enriched[1].get("photo_path") == str(img)
     pin_rgba = _make_map_photo_pin_rgba(img, size=80)
     assert pin_rgba is not None and pin_rgba.mode == "RGBA"
+
+
+def test_ai_inferred_and_multi_photo_menu_coords_trusted(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from auto_video_editor.models import MediaItem
+    from auto_video_editor.stages.firebase_source import (
+        _collect_storage_entries,
+        _should_trust_firestore_coords,
+    )
+
+    jst = timezone(timedelta(hours=9))
+    late_upload_ms = int(datetime(2026, 12, 19, 23, 30, 0, tzinfo=jst).timestamp() * 1000)
+    morning_item = MediaItem(
+        media_id="m1",
+        file_path=tmp_path / "m1.jpg",
+        media_type="photo",
+        width=100,
+        height=100,
+        captured_at=datetime(2026, 12, 19, 10, 15, 0),
+        has_exif_captured_at=True,
+    )
+
+    # Even when uploaded hours later at a hotel, ai_itinerary and ai_inferred MUST be trusted
+    assert _should_trust_firestore_coords(
+        morning_item,
+        {"lat": 34.3298, "lng": 134.0445, "coord_source": "ai_itinerary", "created_at_ms": late_upload_ms},
+    ) is True
+    assert _should_trust_firestore_coords(
+        morning_item,
+        {"lat": 34.3460, "lng": 134.0494, "coord_source": "ai_inferred", "created_at_ms": late_upload_ms},
+    ) is True
+
+    # Multi-photo aiMenus should preserve per-photo coordinates and placeName
+    entries, _ = _collect_storage_entries(
+        quotes_docs=[],
+        missions_docs=[],
+        menus_docs=[
+            {
+                "id": "menu-multi",
+                "author": "A",
+                "createdAt": "2026-12-19T12:00:00+09:00",
+                "createdAtMs": late_upload_ms,
+                "photos": [
+                    {
+                        "storagePath": "trips/t/media/menus/p1.jpg",
+                        "lat": 34.3460,
+                        "lng": 134.0494,
+                        "coordSource": "ai_inferred",
+                        "placeName": "兵庫町商店街",
+                    },
+                    {
+                        "storagePath": "trips/t/media/menus/p2.jpg",
+                        "lat": 34.3298,
+                        "lng": 134.0445,
+                        "coordSource": "exif",
+                    },
+                ],
+            }
+        ],
+        date_keys={"2026-12-19"},
+    )
+    by_path = {e["storage_path"]: e for e in entries}
+    assert by_path["trips/t/media/menus/p1.jpg"]["coord_source"] == "ai_inferred"
+    assert by_path["trips/t/media/menus/p1.jpg"]["lat"] == 34.3460
+    assert by_path["trips/t/media/menus/p1.jpg"]["spot_name"] == "兵庫町商店街"
+    assert by_path["trips/t/media/menus/p2.jpg"]["coord_source"] == "exif"
+    assert by_path["trips/t/media/menus/p2.jpg"]["lat"] == 34.3298

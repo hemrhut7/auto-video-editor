@@ -39,7 +39,7 @@ def _should_trust_firestore_coords(
     if meta.get("lat") is None or meta.get("lng") is None:
         return False
     coord_source = str(meta.get("coord_source") or "").strip().lower()
-    if coord_source in ("exif", "mission_spot", "simulated_gps"):
+    if coord_source in ("exif", "mission_spot", "simulated_gps", "ai_itinerary", "ai_inferred"):
         return True
     if item.has_exif_captured_at and item.captured_at is not None and meta.get("created_at_ms"):
         try:
@@ -285,7 +285,32 @@ def _collect_trip_highlight_inputs(
         lng = menu.get("lng") if isinstance(menu.get("lng"), (int, float)) else None
         created_ms = menu.get("createdAtMs") if isinstance(menu.get("createdAtMs"), (int, float)) else None
 
-        if sp and sp not in seen_paths and not (effective_exclude and sp in consumed_paths):
+        menu_photos = [p for p in (menu.get("photos") or []) if isinstance(p, dict)]
+        if menu_photos:
+            for p in menu_photos:
+                p_sp = str(p.get("storagePath") or p.get("previewPath") or "").strip()
+                if not p_sp or p_sp in seen_paths or (effective_exclude and p_sp in consumed_paths):
+                    continue
+                seen_paths.add(p_sp)
+                p_lat = p.get("lat") if isinstance(p.get("lat"), (int, float)) else lat
+                p_lng = p.get("lng") if isinstance(p.get("lng"), (int, float)) else lng
+                p_coord_src = str(p.get("coordSource") or menu.get("coordSource") or "").strip().lower()
+                p_place = sanitize_location_label(p.get("placeName")) or loc_only
+                p_ts = p.get("capturedAtMs") if isinstance(p.get("capturedAtMs"), (int, float)) else created_ms
+                media_entries.append(
+                    {
+                        "storage_path": p_sp,
+                        "uploader": uploader,
+                        "lat": p_lat,
+                        "lng": p_lng,
+                        "coord_source": p_coord_src,
+                        "spot_name": p_place or None,
+                        "is_anonymous": False,
+                        "created_at_ms": p_ts,
+                        "date_key": dk,
+                    }
+                )
+        elif sp and sp not in seen_paths and not (effective_exclude and sp in consumed_paths):
             seen_paths.add(sp)
             media_entries.append(
                 {
@@ -297,6 +322,7 @@ def _collect_trip_highlight_inputs(
                     "spot_name": loc_only or None,
                     "is_anonymous": False,
                     "created_at_ms": created_ms,
+                    "date_key": dk,
                 }
             )
 
