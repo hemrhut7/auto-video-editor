@@ -10,6 +10,7 @@ from auto_video_editor.duration import plan_duration
 from auto_video_editor.models import EDLClip, EditDecisionList, MediaItem, MusicTrack, VisionFeatures
 from auto_video_editor.pipeline import run_pipeline
 from auto_video_editor.stages.decision_curator import (
+    DECISION_MODEL,
     DecisionCurator,
     classify_and_score_answers,
 )
@@ -332,3 +333,56 @@ def test_gemini_director_soft_ratio_and_decision_metadata(tmp_path: Path):
     assert '"photo_category": "people"' in prompts_seen[0]
     assert '"decision_score": 84.5' in prompts_seen[0]
     assert "純風景照比例控制（重要）" in prompts_seen[1]
+
+
+def test_decision_model_and_free_key_resolution(monkeypatch, tmp_path: Path):
+    assert DECISION_MODEL == "gemini-decision-2"
+
+    # Prefer GEMINI_API_KEY_FREE over GEMINI_API_KEY_DEV_FREE and GEMINI_API_KEY
+    monkeypatch.setenv("GEMINI_API_KEY", "paid-key")
+    monkeypatch.setenv("GEMINI_API_KEY_FREE", "free-key")
+    monkeypatch.setenv("GEMINI_API_KEY_DEV_FREE", "dev-free-key")
+    cfg = PipelineConfig(input_dir=tmp_path, output_dir=tmp_path)
+    cfg.resolve_credentials()
+    assert cfg.gemini_api_key == "paid-key"
+    assert cfg.gemini_api_key_free == "free-key"
+
+    # Fall back to GEMINI_API_KEY_DEV_FREE when GEMINI_API_KEY_FREE is absent
+    monkeypatch.delenv("GEMINI_API_KEY_FREE", raising=False)
+    cfg2 = PipelineConfig(input_dir=tmp_path, output_dir=tmp_path)
+    cfg2.resolve_credentials()
+    assert cfg2.gemini_api_key_free == "dev-free-key"
+
+    # Pipeline passes gemini_api_key_free to DecisionCurator when instantiated
+    input_dir = tmp_path / "in"
+    output_dir = tmp_path / "out"
+    input_dir.mkdir()
+    _write_distinct_photo(input_dir / "one.jpg", seed=11)
+    captured_keys = []
+
+    class RecordingCurator(DecisionCurator):
+        def __init__(self, api_key, **kwargs):
+            captured_keys.append(api_key)
+            super().__init__(
+                api_key=api_key,
+                request_fn=lambda payload: (
+                    200,
+                    {"answers": {"is_memorable_travel_photo": {"noul": 0.1}}},
+                ),
+                **kwargs,
+            )
+
+    cfg3 = PipelineConfig(
+        input_dir=input_dir,
+        output_dir=output_dir,
+        target_duration_sec=None,
+        min_assets_30s=1,
+        vision_backend="local",
+        director_backend="local",
+        enable_decision_curation=True,
+        gemini_api_key="paid-key",
+        gemini_api_key_free="free-key",
+    )
+    with patch("auto_video_editor.pipeline.DecisionCurator", RecordingCurator):
+        run_pipeline(cfg3)
+    assert captured_keys == ["free-key"]

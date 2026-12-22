@@ -104,6 +104,7 @@ class PipelineConfig:
     enable_geocode: bool = False
     cluster_radius_m: float = 400.0
     gemini_api_key: Optional[str] = None
+    gemini_api_key_free: Optional[str] = None
     google_application_credentials: Optional[str] = None
     music_dir: Path = field(default_factory=find_default_music_dir)
     workspace_tmp_dir: Path = field(default_factory=lambda: DEFAULT_MODULE_ROOT / "workspace_tmp")
@@ -125,6 +126,8 @@ class PipelineConfig:
         """Populate API keys and credential paths from environment variables."""
         if not self.gemini_api_key:
             self.gemini_api_key = os.getenv("GEMINI_API_KEY")
+        if not self.gemini_api_key_free:
+            self.gemini_api_key_free = os.getenv("GEMINI_API_KEY_FREE") or os.getenv("GEMINI_API_KEY_DEV_FREE")
         env_model = os.getenv("GEMINI_MODEL")
         if env_model and self.gemini_model == "gemini-4-hydrogen":
             # Only override default if user didn't explicitly pass a newer model via CLI

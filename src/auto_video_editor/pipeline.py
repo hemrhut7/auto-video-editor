@@ -623,15 +623,16 @@ def run_pipeline(
         )
         apply_quote_score_boost(candidates, features_map)
 
-        # Stage 2c: gemini-decision-1 per-photo curation, junk elimination & ratio recommendation
+        # Stage 2c: gemini-decision-2 per-photo curation, junk elimination & ratio recommendation
         decision_used = False
         junk_items: list[MediaItem] = []
         junk_filtered_count = 0
         recommended_scenic_ratio: Optional[float] = None
         curator: Optional[DecisionCurator] = decision_curator
-        if curator is None and config.enable_decision_curation and config.gemini_api_key:
+        decision_api_key = config.gemini_api_key_free or config.gemini_api_key
+        if curator is None and config.enable_decision_curation and decision_api_key:
             curator = DecisionCurator(
-                api_key=config.gemini_api_key,
+                api_key=decision_api_key,
                 memorable_threshold=config.decision_memorable_threshold,
                 concurrency=config.decision_concurrency,
             )

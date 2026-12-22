@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from ..models import MediaItem, PhotoCategory, VisionFeatures
 
 
-DECISION_MODEL = "gemini-decision-1"
+DECISION_MODEL = "gemini-decision-2"
 DECISION_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DEFAULT_MEMORABLE_THRESHOLD = 0.45
 
@@ -85,7 +85,7 @@ _SCORE_DIM_SPECS: dict[str, dict[str, Any]] = {
 
 
 def build_curation_questions() -> dict[str, Any]:
-    """Build the 6-question schema for per-photo gemini-decision-1 curation."""
+    """Build the 6-question schema for per-photo gemini-decision-2 curation."""
     questions: dict[str, Any] = {
         "is_memorable_travel_photo": {
             "type": "noul",
@@ -205,7 +205,7 @@ def classify_and_score_answers(
 
 
 def build_ratio_questions(pool_summary: str) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    """Build text-only Stage 2c-2 ratio recommendation request for gemini-decision-1."""
+    """Build text-only Stage 2c-2 ratio recommendation request for gemini-decision-2."""
     input_items = [{"type": "text", "text": pool_summary}]
     questions = {
         "ratio_people_heavy": {
@@ -234,7 +234,7 @@ def build_ratio_questions(pool_summary: str) -> tuple[list[dict[str, str]], dict
 
 
 class DecisionCurator:
-    """Two-stage travel highlight photo curator backed by gemini-decision-1."""
+    """Two-stage travel highlight photo curator backed by gemini-decision-2."""
 
     def __init__(
         self,
@@ -339,7 +339,7 @@ class DecisionCurator:
         items: list[MediaItem],
         features: dict[str, VisionFeatures],
     ) -> tuple[list[MediaItem], list[MediaItem]]:
-        """Evaluate candidates with gemini-decision-1 and separate junk from kept assets."""
+        """Evaluate candidates with gemini-decision-2 and separate junk from kept assets."""
         if not items:
             return [], []
 
@@ -388,7 +388,7 @@ class DecisionCurator:
         kept_items: list[MediaItem],
         features: dict[str, VisionFeatures],
     ) -> Optional[float]:
-        """Ask gemini-decision-1 to recommend a scenic/people ratio from pool statistics."""
+        """Ask gemini-decision-2 to recommend a scenic/people ratio from pool statistics."""
         if not kept_items:
             return None
 
