@@ -39,7 +39,7 @@ def _should_trust_firestore_coords(
     if meta.get("lat") is None or meta.get("lng") is None:
         return False
     coord_source = str(meta.get("coord_source") or "").strip().lower()
-    if coord_source in ("exif", "mission_spot", "simulated_gps", "ai_itinerary", "ai_inferred"):
+    if coord_source in ("exif", "mission_spot", "simulated_gps", "ai_itinerary", "ai_inferred", "ai_area"):
         return True
     if item.has_exif_captured_at and item.captured_at is not None and meta.get("created_at_ms"):
         try:
