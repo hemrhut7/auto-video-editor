@@ -162,7 +162,7 @@ def main() -> int:
             balance_per_day=is_recap,
             past_titles=highlight_state["pastTitles"],
             outro_style=("journey_map_recap" if is_recap else os.environ.get("OUTRO_STYLE", "").strip()),
-            outro_duration_sec=5.5 if is_recap else 4.0,
+            outro_duration_sec=6.5 if is_recap else 4.8,
             used_outro_styles=[] if is_recap else list(highlight_state.get("usedOutroStyles") or []),
             outro_route_points=outro_route_points,
             theme_primary_color=visual_cfg["theme_primary_color"],

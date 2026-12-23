@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1530,43 +1531,56 @@ def _compute_photo_wall_state(
     }
 
 
+def _shorten_music_credit(music_credit: str) -> str:
+    """Strip verbose license parentheticals so the outro BGM credit stays crisp on one line."""
+    text = str(music_credit or "").strip()
+    if not text:
+        return ""
+    cleaned = re.sub(r"\s*\(.*$", "", text).strip()
+    cleaned = cleaned.replace("—", "·").replace("–", "-")
+    return cleaned or text
+
+
 def _make_centered_bgm_badge_rgba(
     music_credit: str,
     target_w: int,
     target_h: int,
     font_path: Optional[Path],
+    *,
+    position: str = "center",
 ) -> Optional[np.ndarray]:
-    """Render subtle small centered BGM credit text layer (no title, no Captured By)."""
-    text = str(music_credit or "").strip()
+    """Render subtle small BGM credit text layer (center or bottom safe area)."""
+    text = _shorten_music_credit(music_credit)
     if not text:
         return None
     img = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    font = _load_font(font_path, max(20, int(round(target_w * 0.025))))
-    max_w = target_w - 140
-    lines = _wrap_text_lines(draw, text, font, max_w, max_lines=2)
+    font_scale = 0.021 if position == "bottom" else 0.025
+    font = _load_font(font_path, max(18, int(round(target_w * font_scale))))
+    max_w = target_w - 120
+    lines = _wrap_text_lines(draw, text, font, max_w, max_lines=1 if position == "bottom" else 2)
     if not lines:
         return None
 
-    line_h = int(round(font.size * 1.45)) if hasattr(font, "size") else 36
+    line_h = int(round(font.size * 1.4)) if hasattr(font, "size") else 32
     total_h = len(lines) * line_h
-    pad_x, pad_y = 32, 16
+    pad_x, pad_y = (26, 12) if position == "bottom" else (32, 16)
     widths = [draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0] for ln in lines]
     box_w = min(target_w - 96, max(widths) + pad_x * 2)
     box_h = total_h + pad_y * 2
     bx0 = (target_w - box_w) // 2
-    by0 = (target_h - box_h) // 2
+    by0 = (target_h - box_h - max(96, int(round(target_h * 0.06)))) if position == "bottom" else (target_h - box_h) // 2
 
     draw.rounded_rectangle(
         [(bx0, by0), (bx0 + box_w, by0 + box_h)],
         radius=18,
-        fill=(10, 12, 18, 150),
-        outline=(255, 255, 255, 55),
+        fill=(14, 18, 26, 165),
+        outline=(255, 255, 255, 60),
         width=1,
     )
     y = by0 + pad_y
     for ln, lw in zip(lines, widths):
-        draw.text(((target_w - lw) // 2, y), ln, font=font, fill=(240, 244, 250, 235))
+        draw.text(((target_w - lw) // 2, y), ln, font=font, fill=(244, 246, 250, 238))
         y += line_h
     return np.asarray(img, dtype=np.uint8)
 
@@ -1820,34 +1834,44 @@ def _make_filmstrip_roll_outro_clip(
     return VideoClip(make_frame, duration=duration)
 
 
-def _make_map_photo_pin_rgba(photo_path: Path, size: int = 92) -> Optional[Image.Image]:
-    """Pre-render a crisp rounded square photo thumbnail with white border and subtle shadow for map pins."""
+def _make_map_photo_pin_rgba(
+    photo_path: Path,
+    size: int = 124,
+    angle_deg: float = 0.0,
+) -> Optional[Image.Image]:
+    """Pre-render a polaroid-style photo card with white border, wider chin, drop shadow, and gentle tilt."""
     try:
         with Image.open(photo_path) as raw:
             im = ImageOps.exif_transpose(raw).convert("RGB")
             sq = ImageOps.fit(im, (size, size), method=Image.Resampling.LANCZOS)
     except Exception:
         return None
-    border = 4
-    pad = 4
-    total = size + border * 2 + pad * 2
-    card = Image.new("RGBA", (total, total), (0, 0, 0, 0))
-    d = ImageDraw.Draw(card)
-    # Soft drop shadow + white rounded frame
+    border = max(5, int(round(size * 0.05)))
+    chin = max(12, int(round(size * 0.14)))
+    shadow_pad = 10
+    card_w = size + border * 2
+    card_h = size + border + chin
+    base = Image.new("RGBA", (card_w + shadow_pad * 2, card_h + shadow_pad * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(base)
+    # Soft drop shadow + warm white polaroid body
     d.rounded_rectangle(
-        [(pad + 2, pad + 3), (pad + size + border * 2 + 2, pad + size + border * 2 + 3)],
-        radius=14,
-        fill=(12, 16, 24, 140),
+        [(shadow_pad + 3, shadow_pad + 5), (shadow_pad + card_w + 3, shadow_pad + card_h + 5)],
+        radius=10,
+        fill=(18, 22, 30, 95),
     )
     d.rounded_rectangle(
-        [(pad, pad), (pad + size + border * 2, pad + size + border * 2)],
-        radius=14,
-        fill=(255, 255, 255, 245),
+        [(shadow_pad, shadow_pad), (shadow_pad + card_w, shadow_pad + card_h)],
+        radius=8,
+        fill=(252, 250, 245, 252),
+        outline=(228, 222, 210, 230),
+        width=1,
     )
     mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([(0, 0), (size - 1, size - 1)], radius=10, fill=255)
-    card.paste(sq, (pad + border, pad + border), mask)
-    return card
+    ImageDraw.Draw(mask).rounded_rectangle([(0, 0), (size - 1, size - 1)], radius=4, fill=255)
+    base.paste(sq, (shadow_pad + border, shadow_pad + border), mask)
+    if abs(angle_deg) > 0.1:
+        base = base.rotate(angle_deg, resample=Image.Resampling.BICUBIC, expand=True)
+    return base
 
 
 def _make_journey_map_recap_outro_clip(
@@ -1858,11 +1882,11 @@ def _make_journey_map_recap_outro_clip(
     target_w: int = 1080,
     target_h: int = 1920,
     font_path: Optional[Path] = None,
-    duration: float = 4.0,
+    duration: float = 6.5,
     palette: Optional[dict] = None,
     map_tile_cache_dir: Optional[Path] = None,
 ) -> VideoClip:
-    """Render a 4.0s OSM full-day itinerary route recap with smooth zoom-in -> zoom-out and progressive path drawing."""
+    """Render a soft Japanese-magazine map recap with chronological glowing dots, ripples, tilted polaroid cards (no route lines or text labels), and bottom BGM credit."""
     pal = palette or _resolve_theme_palette()
     center_pil = Image.fromarray(center_frame_rgb.astype(np.uint8)).convert("RGB")
     if center_pil.size != (target_w, target_h):
@@ -1870,8 +1894,8 @@ def _make_journey_map_recap_outro_clip(
     crisp_center_arr = np.asarray(center_pil, dtype=np.float32)
 
     pts_latlng = [(float(p["lat"]), float(p["lng"])) for p in route_points]
-    base_w = int(round(target_w * 1.32))
-    base_h = int(round(target_h * 1.32))
+    base_w = int(round(target_w * 1.24))
+    base_h = int(round(target_h * 1.24))
     map_base, project = _render_map_canvas(
         pts_latlng,
         base_w,
@@ -1880,115 +1904,210 @@ def _make_journey_map_recap_outro_clip(
         tile_source="osm",
         cache_dir=map_tile_cache_dir,
     )
+    map_base = _apply_japanese_map_grade(map_base)
     proj_pts = [project(lat, lng) for lat, lng in pts_latlng]
-    names = [str(p.get("name") or "").strip()[:12] for p in route_points]
-    pin_font = _load_font(font_path, max(20, int(round(base_w * 0.022))))
-    bgm_rgba = _make_centered_bgm_badge_rgba(music_credit, target_w, target_h, font_path)
+    bgm_rgba = _make_centered_bgm_badge_rgba(music_credit, target_w, target_h, font_path, position="bottom")
     bgm_rgb = bgm_rgba[:, :, :3].astype(np.float32) if bgm_rgba is not None else None
     bgm_a_base = (bgm_rgba[:, :, 3:4].astype(np.float32) / 255.0) if bgm_rgba is not None else None
 
-    # Pre-render rounded white-bordered photo thumbnails ONCE outside make_frame (fast 30fps compositing)
-    photo_thumb_size = max(72, int(round(base_w * 0.068)))
-    pre_rendered_photos: dict[int, Image.Image] = {}
+    def _overlap_metrics(
+        box: tuple[int, int, int, int],
+        existing_boxes: list[tuple[int, int, int, int]],
+    ) -> tuple[float, float]:
+        x0, y0, x1, y1 = box
+        box_area = max(1, (x1 - x0) * (y1 - y0))
+        max_ratio = 0.0
+        total_inter = 0
+        for ox0, oy0, ox1, oy1 in existing_boxes:
+            ix = max(0, min(x1, ox1) - max(x0, ox0))
+            iy = max(0, min(y1, oy1) - max(y0, oy0))
+            inter = ix * iy
+            if inter > 0:
+                ob_area = max(1, (ox1 - ox0) * (oy1 - oy0))
+                ratio = inter / max(1, min(box_area, ob_area))
+                if ratio > max_ratio:
+                    max_ratio = ratio
+                total_inter += inter
+        return max_ratio, total_inter / box_area
+
+    # Pre-render tilted polaroid photo cards and compute overlapping scrapbook layout (fitting 25-30 cards near real pins)
+    photo_thumb_size = max(90, int(round(base_w * 0.082)))
+    tilt_cycle = (-6.0, 4.8, -3.2, 5.5, -4.5, 3.0, 6.2, -5.0, 2.4, -3.8)
+    placed_photos: list[tuple[int, int, int, Image.Image]] = []  # (stop_idx, cx, cy, rgba_card)
+    placed_boxes: list[tuple[int, int, int, int]] = []
+    safe_margin_x = 24
+    safe_margin_top = 48
+    safe_margin_bottom = int(round(base_h * 0.13))  # reserve bottom safe zone for BGM pill
+
+    def _compass_offsets(radius: int) -> list[tuple[int, int]]:
+        diag = int(round(radius * 0.72))
+        return [
+            (0, -radius),        # above
+            (diag, -diag),       # top-right
+            (-diag, -diag),      # top-left
+            (diag, diag),        # bottom-right
+            (-diag, diag),       # bottom-left
+            (0, radius),         # below
+            (radius, 0),         # right
+            (-radius, 0),        # left
+        ]
+
+    d_core = int(round(photo_thumb_size * 0.42))
+    d_in = int(round(photo_thumb_size * 0.78))
+    d_mid = int(round(photo_thumb_size * 1.18))
+    d_out = int(round(photo_thumb_size * 1.60))
+    d_far = int(round(photo_thumb_size * 2.05))
+    close_offsets = _compass_offsets(d_core) + _compass_offsets(d_in)
+    all_offsets = close_offsets + _compass_offsets(d_mid) + _compass_offsets(d_out) + _compass_offsets(d_far)
+
     for idx, pt in enumerate(route_points):
         p_raw = pt.get("photo_path")
-        if p_raw and Path(str(p_raw)).is_file():
-            pin_img = _make_map_photo_pin_rgba(Path(str(p_raw)), size=photo_thumb_size)
-            if pin_img is not None:
-                pre_rendered_photos[idx] = pin_img
+        if not (p_raw and Path(str(p_raw)).is_file()):
+            continue
+        angle = tilt_cycle[len(placed_photos) % len(tilt_cycle)]
+        pin_img = _make_map_photo_pin_rgba(Path(str(p_raw)), size=photo_thumb_size, angle_deg=angle)
+        if pin_img is None:
+            continue
+        px, py = proj_pts[idx]
+        pw, ph = pin_img.size
 
-    # Compute overall bounding center for full zoom-out view
+        in_bounds_candidates: list[tuple[bool, int, int, int, int, tuple[int, int, int, int]]] = []
+        for off_idx, (ox, oy) in enumerate(all_offsets):
+            cx, cy = int(round(px + ox)), int(round(py + oy))
+            x0, y0 = cx - pw // 2, cy - ph // 2
+            x1, y1 = x0 + pw, y0 + ph
+            if x0 < safe_margin_x or y0 < safe_margin_top or x1 > base_w - safe_margin_x or y1 > base_h - safe_margin_bottom:
+                continue
+            in_bounds_candidates.append((off_idx < len(close_offsets), cx, cy, ox, oy, (x0, y0, x1, y1)))
+
+        chosen: Optional[tuple[int, int, tuple[int, int, int, int]]] = None
+        # Pass 1: tight same-spot clustering (d_core + d_in, first 16 offsets)
+        for is_close, cx, cy, _ox, _oy, box in in_bounds_candidates:
+            if not is_close:
+                continue
+            max_r, tot_r = _overlap_metrics(box, placed_boxes)
+            if max_r <= 0.24 and tot_r <= 0.42:
+                chosen = (cx, cy, box)
+                break
+
+        # Pass 2: natural scrapbook overlap up to 36% (68% cumulative)
+        if chosen is None:
+            best_score_f: Optional[float] = None
+            far_denom = max(1.0, float(d_far))
+            for _is_close, cx, cy, ox, oy, box in in_bounds_candidates:
+                max_r, tot_r = _overlap_metrics(box, placed_boxes)
+                if max_r <= 0.36 and tot_r <= 0.68:
+                    score_f = max_r * 0.55 + (math.hypot(ox, oy) / far_denom) * 0.45
+                    if best_score_f is None or score_f < best_score_f:
+                        best_score_f = score_f
+                        chosen = (cx, cy, box)
+
+        # Pass 3: dense-cluster fallback up to 46% (92% cumulative)
+        if chosen is None:
+            best_score_f3: Optional[float] = None
+            far_denom = max(1.0, float(d_far))
+            for _is_close, cx, cy, ox, oy, box in in_bounds_candidates:
+                max_r, tot_r = _overlap_metrics(box, placed_boxes)
+                if max_r <= 0.46 and tot_r <= 0.92:
+                    score_f3 = (math.hypot(ox, oy) / far_denom) * 0.50 + max_r * 0.50
+                    if best_score_f3 is None or score_f3 < best_score_f3:
+                        best_score_f3 = score_f3
+                        chosen = (cx, cy, box)
+
+        if chosen is not None:
+            placed_boxes.append(chosen[2])
+            placed_photos.append((idx, chosen[0], chosen[1], pin_img))
+
+    # Compute overall bounding center for smooth zoom-out overview
     xs = [p[0] for p in proj_pts]
     ys = [p[1] for p in proj_pts]
     all_cx = (min(xs) + max(xs)) / 2.0
     all_cy = (min(ys) + max(ys)) / 2.0
     start_cx, start_cy = proj_pts[0]
 
-    n_segs = max(1, len(proj_pts) - 1)
-    draw_span = max(1.2, float(duration) - 1.5)
-    zoom_span = max(1.4, float(duration) - 1.3)
+    draw_start = 0.30
+    draw_span = max(2.2, float(duration) - 2.0)
+    zoom_span = max(1.6, float(duration) - 2.0)
+    active_rgb = _blend_rgb(pal["accent_rgb"], (198, 86, 68), 0.72)
+    n_pins = len(placed_photos)
+    n_pts = len(proj_pts)
 
     def make_frame(t: float) -> np.ndarray:
         t_c = max(0.0, min(duration, float(t)))
-        # Progressive route drawing scaled proportionally to outro duration
-        route_p = _ease_in_out_cubic((t_c - 0.35) / draw_span)
-        canvas = map_base.copy()
+        canvas = map_base.copy().convert("RGBA")
         draw = ImageDraw.Draw(canvas, "RGBA")
 
-        total_f = route_p * n_segs
-        full_segs = int(math.floor(total_f))
-        part_f = total_f - full_segs
-
-        # Draw completed route segments + active partial segment
-        drawn_pts = list(proj_pts[: min(len(proj_pts), full_segs + 1)])
-        if full_segs < n_segs and part_f > 0.001:
-            ax, ay = proj_pts[full_segs]
-            bx, by = proj_pts[full_segs + 1]
-            drawn_pts.append((ax + (bx - ax) * part_f, ay + (by - ay) * part_f))
-
-        if len(drawn_pts) >= 2:
-            draw.line(drawn_pts, fill=(16, 22, 32, 165), width=14, joint="curve")
-            draw.line(drawn_pts, fill=pal["accent_rgba"], width=8, joint="curve")
-
-        # Draw lit stop markers, non-overlapping photo thumbnails & labels
-        reached_count = min(len(proj_pts), full_segs + 1 + (1 if route_p >= 0.99 else 0))
-        placed_boxes: list[tuple[int, int, int, int]] = []
-        for idx in range(reached_count):
-            px, py = proj_pts[idx]
-            r = 12 if idx in (0, len(proj_pts) - 1) else 9
-            draw.ellipse([(px - r - 3, py - r - 3), (px + r + 3, py + r + 3)], fill=(18, 22, 30, 220))
-            draw.ellipse([(px - r, py - r), (px + r, py + r)], fill=pal["accent_rgba"], outline=(255, 255, 255, 240), width=2)
-
-            # Place pre-rendered photo thumbnail near stop pin without overlapping prior cards/labels
-            pin_photo = pre_rendered_photos.get(idx)
-            if pin_photo is not None:
-                pw, ph = pin_photo.size
-                offsets = [
-                    (int(px - pw // 2), int(py - r - ph - 6)),
-                    (int(px + r + 8), int(py - ph // 2)),
-                    (int(px - r - pw - 8), int(py - ph // 2)),
-                    (int(px - pw // 2), int(py + r + 8)),
-                ]
-                for tx0, ty0 in offsets:
-                    tx1, ty1 = tx0 + pw, ty0 + ph
-                    if tx0 < 12 or ty0 < 12 or tx1 > base_w - 12 or ty1 > base_h - 12:
-                        continue
-                    overlaps_photo = any(
-                        not (tx1 < ob[0] or tx0 > ob[2] or ty1 < ob[1] or ty0 > ob[3])
-                        for ob in placed_boxes
+        # Layer 1: Chronological glowing dots + soft expanding ripples (no route or leader lines)
+        if n_pins > 0:
+            for order_idx, (stop_idx, _cx, _cy, _card_rgba) in enumerate(placed_photos):
+                trigger_t = draw_start + (order_idx / max(1, n_pins - 1)) * draw_span if n_pins > 1 else draw_start
+                if t_c < trigger_t:
+                    continue
+                dt = t_c - trigger_t
+                dot_a = min(1.0, dt / 0.14)
+                px, py = proj_pts[stop_idx]
+                draw.ellipse([(px - 16, py - 16), (px + 16, py + 16)], fill=(*active_rgb, int(72 * dot_a)))
+                draw.ellipse([(px - 10, py - 10), (px + 10, py + 10)], fill=(255, 252, 246, int(235 * dot_a)))
+                draw.ellipse([(px - 6, py - 6), (px + 6, py + 6)], fill=(*active_rgb, int(255 * dot_a)))
+                if dt <= 0.48:
+                    rip_p = dt / 0.48
+                    rip_r = 10 + 28 * rip_p
+                    rip_a = int(round(195 * (1.0 - rip_p)))
+                    draw.ellipse(
+                        [(px - rip_r, py - rip_r), (px + rip_r, py + rip_r)],
+                        outline=(*active_rgb, rip_a),
+                        width=3,
                     )
-                    if not overlaps_photo:
-                        placed_boxes.append((tx0, ty0, tx1, ty1))
-                        canvas.paste(pin_photo, (tx0, ty0), pin_photo)
-                        break
+        else:
+            for order_idx, (px, py) in enumerate(proj_pts):
+                trigger_t = draw_start + (order_idx / max(1, n_pts - 1)) * draw_span if n_pts > 1 else draw_start
+                if t_c < trigger_t:
+                    continue
+                dt = t_c - trigger_t
+                dot_a = min(1.0, dt / 0.14)
+                draw.ellipse([(px - 16, py - 16), (px + 16, py + 16)], fill=(*active_rgb, int(72 * dot_a)))
+                draw.ellipse([(px - 10, py - 10), (px + 10, py + 10)], fill=(255, 252, 246, int(235 * dot_a)))
+                draw.ellipse([(px - 6, py - 6), (px + 6, py + 6)], fill=(*active_rgb, int(255 * dot_a)))
+                if dt <= 0.48:
+                    rip_p = dt / 0.48
+                    rip_r = 10 + 28 * rip_p
+                    rip_a = int(round(195 * (1.0 - rip_p)))
+                    draw.ellipse(
+                        [(px - rip_r, py - rip_r), (px + rip_r, py + rip_r)],
+                        outline=(*active_rgb, rip_a),
+                        width=3,
+                    )
 
-            lbl = names[idx]
-            if lbl:
-                tb = draw.textbbox((0, 0), lbl, font=pin_font)
-                tw, th = tb[2] - tb[0], tb[3] - tb[1]
-                bx0 = int(px - tw / 2 - 10)
-                by0 = int(py + r + 8) if pin_photo is not None else int(py - r - th - 18)
-                bx1 = bx0 + tw + 20
-                by1 = by0 + th + 10
-                overlaps = any(
-                    not (bx1 < ob[0] or bx0 > ob[2] or by1 < ob[1] or by0 > ob[3])
-                    for ob in placed_boxes
-                )
-                if not overlaps:
-                    placed_boxes.append((bx0, by0, bx1, by1))
-                    draw.rounded_rectangle([(bx0, by0), (bx1, by1)], radius=10, fill=(14, 18, 26, 200))
-                    draw.text((bx0 + 10, by0 + 4), lbl, font=pin_font, fill=(255, 255, 255, 240))
+        # Layer 2: Polaroid cards pop in 0.06s after each dot in chronological order
+        for order_idx, (_stop_idx, cx, cy, card_rgba) in enumerate(placed_photos):
+            trigger_t = draw_start + (order_idx / max(1, n_pins - 1)) * draw_span if n_pins > 1 else draw_start
+            card_t = t_c - (trigger_t + 0.06)
+            if card_t <= 0.0:
+                continue
+            pop_p = min(1.0, card_t / 0.22)
+            eased = _ease_in_out_cubic(pop_p)
+            if pop_p < 0.999:
+                scale = 0.72 + 0.28 * eased
+                cw = max(16, int(round(card_rgba.width * scale)))
+                ch = max(16, int(round(card_rgba.height * scale)))
+                scaled = card_rgba.resize((cw, ch), Image.Resampling.BILINEAR)
+                if eased < 0.999:
+                    alpha_ch = scaled.getchannel("A").point(lambda a: int(a * eased))
+                    scaled.putalpha(alpha_ch)
+                canvas.paste(scaled, (cx - cw // 2, cy - ch // 2), scaled)
+            else:
+                canvas.paste(card_rgba, (cx - card_rgba.width // 2, cy - card_rgba.height // 2), card_rgba)
 
-        # Smooth zoom-in (1.28x at start stop) -> zoom-out (1.0x full trip overview)
+        # Smooth zoom-in (1.16x near first point) -> zoom-out (1.0x full overview)
         z_p = _ease_in_out_cubic((t_c - 0.30) / zoom_span)
-        zoom = 1.28 - 0.28 * z_p
+        zoom = 1.16 - 0.16 * z_p
         cur_cx = start_cx + (all_cx - start_cx) * z_p
         cur_cy = start_cy + (all_cy - start_cy) * z_p
         win_w = min(float(base_w), max(float(target_w), float(base_w) / zoom))
         win_h = min(float(base_h), max(float(target_h), float(base_h) / zoom))
         x0 = max(0.0, min(float(base_w) - win_w, cur_cx - win_w / 2.0))
         y0 = max(0.0, min(float(base_h) - win_h, cur_cy - win_h / 2.0))
-        crop = canvas.crop((x0, y0, x0 + win_w, y0 + win_h))
+        crop = canvas.convert("RGB").crop((x0, y0, x0 + win_w, y0 + win_h))
         map_arr = np.asarray(crop.resize((target_w, target_h), Image.Resampling.BILINEAR), dtype=np.float32)
 
         # Soft cross-dissolve from last frame into map over first 0.5s
@@ -1998,7 +2117,7 @@ def _make_journey_map_recap_outro_clip(
         else:
             frame = map_arr
 
-        return _apply_tail_dim_and_bgm(frame, t_c, duration, bgm_rgb, bgm_a_base)
+        return _apply_tail_dim_and_bgm(frame, t_c, duration, bgm_rgb, bgm_a_base, dim_tail_sec=1.4)
 
     return VideoClip(make_frame, duration=duration)
 
@@ -2138,6 +2257,7 @@ def render_highlight_video(
 
     try:
         current_time = 0.0
+        landmark_spans: list[tuple[str, float, float]] = []
 
         def _append_interludes_at(idx_key: int) -> None:
             nonlocal current_time
@@ -2178,17 +2298,17 @@ def render_highlight_video(
                 cleanup_clips.append(clip)
 
             video_clips.append(clip)
-            if edl_clip.landmark_label:
-                badge = _make_landmark_badge(
-                    edl_clip.landmark_label,
-                    target_w=target_w,
-                    font_path=font_path,
-                    duration=edl_clip.duration_sec,
-                    start_time=current_time,
-                    palette=palette,
-                )
-                landmark_overlays.append(badge)
-                cleanup_clips.append(badge)
+            lbl_clean = str(edl_clip.landmark_label or "").strip()
+            if lbl_clean:
+                if (
+                    landmark_spans
+                    and landmark_spans[-1][0] == lbl_clean
+                    and abs(landmark_spans[-1][2] - current_time) < 1e-4
+                ):
+                    prev_lbl, prev_start, _ = landmark_spans[-1]
+                    landmark_spans[-1] = (prev_lbl, prev_start, current_time + edl_clip.duration_sec)
+                else:
+                    landmark_spans.append((lbl_clean, current_time, current_time + edl_clip.duration_sec))
             if edl_clip.caption_text:
                 cap = _make_caption_overlay(
                     edl_clip.caption_text,
@@ -2203,6 +2323,18 @@ def render_highlight_video(
                 cleanup_clips.append(cap)
             current_time += edl_clip.duration_sec
             _append_interludes_at(valid_clip_idx)
+
+        for lbl_clean, span_start, span_end in landmark_spans:
+            badge = _make_landmark_badge(
+                lbl_clean,
+                target_w=target_w,
+                font_path=font_path,
+                duration=span_end - span_start,
+                start_time=span_start,
+                palette=palette,
+            )
+            landmark_overlays.append(badge)
+            cleanup_clips.append(badge)
 
         # Append any interludes whose after_clip_index exceeded valid_clip_idx
         extra_keys = sorted((set(cards_by_index.keys()) | set(maps_by_index.keys())) - set(range(0, valid_clip_idx + 1)))

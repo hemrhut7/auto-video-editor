@@ -443,3 +443,262 @@ def test_map_transition_frames_active_segment_only_and_filters_origin_airport(tm
     ]
     filtered = _filter_destination_route_points(raw_route)
     assert [p["name"] for p in filtered] == ["高松機場", "栗林公園", "金刀比羅宮"]
+
+
+def test_in_flight_photos_skip_map_transitions(tmp_path: Path):
+    from PIL import Image
+    from auto_video_editor.pipeline import _build_map_transitions
+
+    pts = [
+        ("高松機場", 34.3405, 134.2755),  # over Seto Inland Sea, labeled Airplane wing
+        ("栗林公園", 34.3299, 134.0439),
+        ("金刀比羅宮", 34.1840, 133.8094),
+    ]
+    media_map = {}
+    features_map = {}
+    clips = []
+    for i, (lbl, lat, lng) in enumerate(pts):
+        p = tmp_path / f"f{i}.jpg"
+        Image.new("RGB", (100, 100)).save(p)
+        mid = f"f{i}"
+        media_map[mid] = MediaItem(
+            media_id=mid, file_path=p, media_type="photo", width=100, height=100, lat=lat, lng=lng, spot_name=lbl
+        )
+        features_map[mid] = VisionFeatures(
+            media_id=mid,
+            labels=["Sky", "Airplane wing", "Cloudscape"] if i == 0 else ["Park", "Nature"],
+        )
+        clips.append(EDLClip(media_id=mid, duration_sec=2.0, landmark_label=lbl))
+
+    edl = EditDecisionList(title="測試", music_id="none", target_duration_sec=60.0, clips=clips)
+    transitions = _build_map_transitions(edl, media_map, features_map=features_map)
+    assert len(edl.clips) == 3  # airplane photo remains in video
+    assert len(transitions) == 1
+    assert transitions[0].from_label == "栗林公園"
+    assert transitions[0].to_label == "金刀比羅宮"
+
+
+def test_landmark_badges_merge_consecutive_identical_labels_and_split_on_interlude(tmp_path: Path, monkeypatch):
+    from PIL import Image
+    from auto_video_editor.models import MapTransition
+    from auto_video_editor.stages import renderer as renderer_mod
+
+    p = tmp_path / "img.jpg"
+    Image.new("RGB", (360, 640), (120, 140, 160)).save(p)
+    media_map = {}
+    clips = []
+    specs = [
+        ("c1", "栗林公園", 2.0),
+        ("c2", "栗林公園", 2.5),  # should merge with c1 -> [0.0, 4.5]
+        ("c3", "四國村", 2.0),    # new label -> [4.5, 6.5]
+        ("c4", "四國村", 2.0),    # after map transition -> MUST split!
+    ]
+    for mid, lbl, dur in specs:
+        media_map[mid] = MediaItem(media_id=mid, file_path=p, media_type="photo", width=360, height=640)
+        clips.append(EDLClip(media_id=mid, duration_sec=dur, landmark_label=lbl))
+
+    edl = EditDecisionList(
+        title="合併測試",
+        music_id="none",
+        target_duration_sec=10.0,
+        clips=clips,
+        map_transitions=[
+            MapTransition(
+                after_clip_index=3,
+                from_lat=34.33,
+                from_lng=134.04,
+                to_lat=34.345,
+                to_lng=134.11,
+                from_label="栗林公園",
+                to_label="四國村",
+                distance_km=12.0,
+                duration_sec=1.5,
+            )
+        ],
+    )
+
+    emitted: list[tuple[str, float, float]] = []
+    orig_badge = renderer_mod._make_landmark_badge
+
+    def spy_badge(label, *args, duration, start_time, **kwargs):
+        emitted.append((label, round(start_time, 2), round(duration, 2)))
+        return orig_badge(label, *args, duration=duration, start_time=start_time, **kwargs)
+
+    monkeypatch.setattr(renderer_mod, "_make_landmark_badge", spy_badge)
+    out_mp4 = tmp_path / "merged.mp4"
+    renderer_mod.render_highlight_video(
+        edl=edl,
+        media_map=media_map,
+        features_map={},
+        audio_plan=None,
+        output_path=out_mp4,
+        target_w=180,
+        target_h=320,
+        fps=5,
+        outro_wall_duration_sec=0.0,
+        map_tile_source="offline",
+    )
+    assert emitted == [
+        ("栗林公園", 0.0, 4.5),
+        ("四國村", 4.5, 2.0),
+        ("四國村", 8.0, 2.0),
+    ]
+
+
+def test_journey_map_recap_no_text_labels_bottom_short_bgm_and_polaroids(tmp_path: Path, monkeypatch):
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from auto_video_editor.stages import renderer as renderer_mod
+
+    assert renderer_mod._shorten_music_credit(
+        "Music: Wanderlust — Declan DP (Creative Commons / Royalty-free (Declan DP))"
+    ) == "Music: Wanderlust · Declan DP"
+
+    # 28 geographically realistic Kagawa points including multi-photo clusters
+    coords = [
+        ("栗林公園南湖", 34.3273, 134.0425),
+        ("栗林公園北湖", 34.3300, 134.0449),
+        ("栗林公園掬月亭", 34.3280, 134.0423),
+        ("高松港旅客大樓", 34.3576, 134.0522),
+        ("高松城", 34.3504, 134.0518),
+        ("高松中央公園", 34.3401, 134.0468),
+        ("丸龜町商店街", 34.3460, 134.0507),
+        ("丸龜町GREEN", 34.3421, 134.0496),
+        ("高松車站廣場", 34.3508, 134.0465),
+        ("天使之路入口", 34.4780, 134.1887),
+        ("天使之路沙洲", 34.4770, 134.1872),
+        ("小豆島土庄港", 34.4875, 134.1755),
+        ("橄欖公園風車", 34.4713, 134.2707),
+        ("橄欖公園海濱", 34.4685, 134.2740),
+        ("呆呆獸公園", 34.2471, 133.9328),
+        ("雲邊寺山頂公園", 34.0353, 133.7218),
+        ("天空之鞦韆", 34.0367, 133.7230),
+        ("雲邊寺纜車", 34.0564, 133.7085),
+        ("金刀比羅宮表參道", 34.1875, 133.8191),
+        ("金刀比羅宮御本宮", 34.1840, 133.8113),
+        ("金刀比羅宮大門", 34.1850, 133.8167),
+        ("滿濃公園東口", 34.1647, 133.8878),
+        ("滿濃公園點燈", 34.1635, 133.8875),
+        ("四國村入口", 34.3442, 134.1084),
+        ("四國村美術館", 34.3459, 134.1099),
+        ("屋島寺", 34.3573, 134.1019),
+        ("獅子之靈巖展望台", 34.3581, 134.0986),
+        ("丸龜城", 34.2861, 133.8003),
+    ]
+    route_points = []
+    for i, (name, lat, lng) in enumerate(coords):
+        p = tmp_path / f"pt{i}.jpg"
+        Image.new("RGB", (240, 240), ((20 * i) % 255, 120, 220 - ((12 * i) % 180))).save(p)
+        route_points.append({"name": name, "lat": lat, "lng": lng, "photo_path": str(p)})
+
+    drawn_texts: list[tuple[str, float]] = []
+    drawn_lines: list = []
+    pasted_cards: list[tuple[int, int]] = []
+    orig_text = ImageDraw.ImageDraw.text
+    orig_line = ImageDraw.ImageDraw.line
+    orig_paste = Image.Image.paste
+
+    def spy_text(self, xy, text, *args, **kwargs):
+        drawn_texts.append((str(text), float(xy[1])))
+        return orig_text(self, xy, text, *args, **kwargs)
+
+    def spy_line(self, xy, *args, **kwargs):
+        drawn_lines.append(xy)
+        return orig_line(self, xy, *args, **kwargs)
+
+    def spy_paste(self, im, box=None, mask=None):
+        if mask is not None and isinstance(im, Image.Image) and im.mode == "RGBA" and im.width >= 80:
+            pasted_cards.append(im.size)
+        return orig_paste(self, im, box, mask)
+
+    def fake_render_map_canvas(pts, canvas_w, canvas_h, palette, **_kwargs):
+        lats = [p[0] for p in pts]
+        lngs = [p[1] for p in pts]
+        min_lat, max_lat = min(lats), max(lats)
+        min_lng, max_lng = min(lngs), max(lngs)
+        lat_span = max(max_lat - min_lat, 0.05)
+        lng_span = max(max_lng - min_lng, 0.05)
+
+        def _proj(lat: float, lng: float) -> tuple[float, float]:
+            x = (0.14 + 0.72 * ((lng - min_lng) / lng_span)) * canvas_w
+            y = (0.19 + 0.62 * ((max_lat - lat) / lat_span)) * canvas_h
+            return (x, y)
+
+        return Image.new("RGB", (canvas_w, canvas_h), (225, 228, 222)), _proj
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy_text)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "line", spy_line)
+    monkeypatch.setattr(Image.Image, "paste", spy_paste)
+    monkeypatch.setattr(renderer_mod, "_render_map_canvas", fake_render_map_canvas)
+
+    center = np.zeros((1920, 1080, 3), dtype=np.uint8)
+    clip = renderer_mod._make_journey_map_recap_outro_clip(
+        center_frame_rgb=center,
+        route_points=route_points,
+        music_credit="Music: Wanderlust — Declan DP (Creative Commons / Royalty-free (Declan DP))",
+        target_w=1080,
+        target_h=1920,
+        duration=6.5,
+    )
+    frame_end = clip.get_frame(6.0)
+    clip.close()
+    assert frame_end.shape == (1920, 1080, 3)
+    # Zero route lines and zero leader lines drawn
+    assert drawn_lines == []
+    # At least 25 polaroid cards placed and pasted on the final frame
+    assert len(pasted_cards) >= 25
+    # No stop location labels drawn at all; only shortened single-line BGM credit at bottom safe area
+    assert all(pt["name"] not in txt for pt in route_points for txt, _ in drawn_texts)
+    assert any(txt == "Music: Wanderlust · Declan DP" and y > 1920 * 0.78 for txt, y in drawn_texts)
+
+
+def test_select_outro_map_photo_pins_prefers_curated_excludes_inflight_and_sorts_chronologically(tmp_path: Path):
+    from datetime import datetime
+    from PIL import Image
+    from auto_video_editor.pipeline import _select_outro_map_photo_pins
+
+    def _mk(mid: str, lat: float, lng: float, hour: int, minute: int, spot: str) -> MediaItem:
+        p = tmp_path / f"{mid}.jpg"
+        Image.new("RGB", (120, 120), (100, 140, 180)).save(p)
+        return MediaItem(
+            media_id=mid,
+            file_path=p,
+            media_type="photo",
+            width=120,
+            height=120,
+            lat=lat,
+            lng=lng,
+            spot_name=spot,
+            captured_at=datetime(2026, 12, 18, hour, minute, 0),
+        )
+
+    candidates = [
+        _mk("inflight", 34.3405, 134.2755, 8, 0, "機窗"),
+        _mk("origin_airport", 24.2647, 120.6206, 7, 0, "台中機場"),
+        _mk("later_high", 34.1840, 133.8094, 15, 0, "金刀比羅宮"),
+        _mk("early_low", 34.3299, 134.0439, 9, 30, "栗林公園"),
+        _mk("mid_award", 34.4776, 134.1886, 12, 15, "天使之路"),
+        _mk("burst_dup_low", 34.3299, 134.0439, 9, 31, "栗林公園"),
+    ]
+    candidates[4].award_rank = 1
+
+    features_map = {
+        "inflight": VisionFeatures(media_id="inflight", labels=["Sky", "Airplane wing", "Cloudscape"], decision_score=0.99),
+        "origin_airport": VisionFeatures(media_id="origin_airport", labels=["Airport"], decision_score=0.95),
+        "later_high": VisionFeatures(media_id="later_high", labels=["Shrine"], decision_score=0.92),
+        "early_low": VisionFeatures(media_id="early_low", labels=["Park"], decision_score=0.60),
+        "mid_award": VisionFeatures(media_id="mid_award", labels=["Beach"], decision_score=0.75),
+        "burst_dup_low": VisionFeatures(media_id="burst_dup_low", labels=["Park"], decision_score=0.40),
+    }
+
+    pins = _select_outro_map_photo_pins(
+        candidates,
+        features_map,
+        selected_ids={"later_high"},
+        max_pins=3,
+    )
+    names = [p["name"] for p in pins]
+    assert "機窗" not in names
+    assert "台中機場" not in names
+    # Chronological order of the 3 distinct curated destination photos
+    assert names == ["栗林公園", "天使之路", "金刀比羅宮"]

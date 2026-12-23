@@ -91,7 +91,7 @@ class PipelineConfig:
     highlight_mode: Literal["daily", "trip_recap"] = "daily"
     balance_per_day: bool = False
     outro_style: str = ""
-    outro_duration_sec: float = 4.0
+    outro_duration_sec: float = 4.8
     used_outro_styles: list[str] = field(default_factory=list)
     outro_route_points: list[dict] = field(default_factory=list)
     past_titles: list[str] = field(default_factory=list)

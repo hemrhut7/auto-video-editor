@@ -191,6 +191,40 @@ def _validate_map_transitions_with_ai(
     return None
 
 
+_IN_FLIGHT_LABELS = {
+    "airplane",
+    "aircraft",
+    "airliner",
+    "aviation",
+    "air travel",
+    "wing",
+    "airplane wing",
+    "airline",
+    "flight",
+    "aerospace engineering",
+    "cloudscape",
+    "aerial photography",
+}
+
+
+def _is_in_flight_media(item: Any, feat: Any = None) -> bool:
+    """Return True if a media item appears to be shot in-flight / out an airplane window."""
+    if item is not None:
+        alt = getattr(item, "altitude_m", None)
+        if alt is not None:
+            try:
+                if float(alt) > 1200.0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    if feat is not None:
+        for lbl in (getattr(feat, "labels", None) or []):
+            low = str(lbl or "").strip().lower()
+            if low in _IN_FLIGHT_LABELS or "airplane wing" in low or "air travel" in low:
+                return True
+    return False
+
+
 def _compute_destination_center(coords: list[tuple[float, float]]) -> Optional[tuple[float, float]]:
     """Return median (lat, lng) as outlier-resistant destination center when >= 3 points exist."""
     valid = [(float(lat), float(lng)) for lat, lng in coords if lat is not None and lng is not None]
@@ -205,8 +239,9 @@ def _compute_destination_center(coords: list[tuple[float, float]]) -> Optional[t
 def _filter_destination_route_points(
     route_points: list[dict[str, Any]],
     max_radius_km: float = 350.0,
+    min_gap_km: float = 1.5,
 ) -> list[dict[str, Any]]:
-    """Exclude far-away origin/return outliers (e.g. departure airport) from map overview routes."""
+    """Exclude far-away origin/return outliers and deduplicate repeated return loops within min_gap_km."""
     if not route_points or len(route_points) < 3:
         return list(route_points or [])
     coords = []
@@ -226,7 +261,25 @@ def _filter_destination_route_points(
             continue
         if _haversine_km(lat, lng, center[0], center[1]) <= max_radius_km:
             filtered.append(p)
-    return filtered if len(filtered) >= 2 else list(route_points)
+    base = filtered if len(filtered) >= 2 else list(route_points)
+
+    # Deduplicate repeated hotel returns / same-area loops so overview map routes stay clean
+    if min_gap_km > 0 and len(base) > 2:
+        deduped: list[dict[str, Any]] = []
+        for p in base:
+            try:
+                lat, lng = float(p["lat"]), float(p["lng"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if any(
+                _haversine_km(lat, lng, float(prev["lat"]), float(prev["lng"])) < min_gap_km
+                for prev in deduped
+            ):
+                continue
+            deduped.append(p)
+        if len(deduped) >= 2:
+            return deduped
+    return base
 
 
 def _build_map_transitions(
@@ -245,6 +298,7 @@ def _build_map_transitions(
     model_chain: Optional[list[str]] = None,
     trip_story_summary: str = "",
     transition_validator_fn: Optional[Callable[[list[dict[str, Any]]], list[int]]] = None,
+    features_map: Optional[dict[str, Any]] = None,
 ) -> list[MapTransition]:
     if len(edl.clips) < 2:
         return []
@@ -301,6 +355,9 @@ def _build_map_transitions(
         m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
         if not m1 or not m2 or m1.lat is None or m1.lng is None or m2.lat is None or m2.lng is None:
             continue
+        if features_map:
+            if _is_in_flight_media(m1, features_map.get(m1.media_id)) or _is_in_flight_media(m2, features_map.get(m2.media_id)):
+                continue
         if bounds is not None and not (_in_bounds(m1.lat, m1.lng, bounds) and _in_bounds(m2.lat, m2.lng, bounds)):
             continue
         if dest_center is not None and (
@@ -471,6 +528,8 @@ def _attach_photos_to_route_points(
         if not img_p or not Path(img_p).is_file():
             continue
         feat = features_map.get(item.media_id)
+        if _is_in_flight_media(item, feat):
+            continue
         score = float(
             getattr(feat, "decision_score", None)
             or getattr(feat, "overall_score", 0.0)
@@ -523,6 +582,112 @@ def _attach_photos_to_route_points(
     for idx, photo_path in matched_indices:
         enriched[idx]["photo_path"] = photo_path
     return enriched
+
+
+def _select_outro_map_photo_pins(
+    candidates: list[MediaItem],
+    features_map: dict,
+    selected_ids: Optional[set[str]] = None,
+    *,
+    max_pins: int = 30,
+    max_region_radius_km: float = 350.0,
+    min_spread_km: float = 0.8,
+) -> list[dict[str, Any]]:
+    """
+    Select high-scoring curated geo-anchored travel photos for the journey_map_recap outro.
+    Excludes in-flight photos and far-away origin/return outliers, prefers spatially spread
+    distinct spots, and returns pins sorted chronologically by captured_at.
+    """
+    if not candidates or max_pins <= 0:
+        return []
+
+    raw_pool: list[tuple[float, MediaItem, Path]] = []
+    coords: list[tuple[float, float]] = []
+    for item in candidates:
+        if item.lat is None or item.lng is None:
+            continue
+        img_p = item.thumbnail_path or (item.file_path if item.media_type == "photo" else None)
+        if not img_p or not Path(img_p).is_file():
+            continue
+        feat = features_map.get(item.media_id)
+        if _is_in_flight_media(item, feat):
+            continue
+        score = float(
+            getattr(feat, "decision_score", None)
+            or getattr(feat, "overall_score", 0.0)
+            or 0.0
+        )
+        if selected_ids and item.media_id in selected_ids:
+            score += 0.25
+        if item.award_rank in (1, 2, 3):
+            score += 0.30
+        if item.quote_text:
+            score += 0.10
+        raw_pool.append((score, item, Path(img_p)))
+        coords.append((float(item.lat), float(item.lng)))
+
+    if not raw_pool:
+        return []
+
+    center = _compute_destination_center(coords)
+    if center is not None:
+        in_region = [
+            entry for entry in raw_pool
+            if _haversine_km(float(entry[1].lat), float(entry[1].lng), center[0], center[1]) <= max_region_radius_km
+        ]
+        if len(in_region) >= 2:
+            raw_pool = in_region
+
+    raw_pool.sort(key=lambda entry: entry[0], reverse=True)
+
+    picked: list[tuple[float, MediaItem, Path]] = []
+    picked_ids: set[str] = set()
+
+    # Pass 1: spatially spread distinct locations first
+    for entry in raw_pool:
+        if len(picked) >= max_pins:
+            break
+        item = entry[1]
+        if any(
+            _haversine_km(float(item.lat), float(item.lng), float(p[1].lat), float(p[1].lng)) < min_spread_km
+            for p in picked
+        ):
+            continue
+        picked.append(entry)
+        picked_ids.add(item.media_id)
+
+    # Pass 2: fill remaining slots avoiding near-identical burst duplicates
+    if len(picked) < max_pins:
+        for entry in raw_pool:
+            if len(picked) >= max_pins:
+                break
+            item = entry[1]
+            if item.media_id in picked_ids:
+                continue
+            item_ts = item.captured_at.timestamp() if item.captured_at else None
+            is_burst = False
+            for _s, existing, _p in picked:
+                dist_km = _haversine_km(float(item.lat), float(item.lng), float(existing.lat), float(existing.lng))
+                if dist_km < 0.05:
+                    ex_ts = existing.captured_at.timestamp() if existing.captured_at else None
+                    if item_ts is None or ex_ts is None or abs(item_ts - ex_ts) < 120.0:
+                        is_burst = True
+                        break
+            if is_burst:
+                continue
+            picked.append(entry)
+            picked_ids.add(item.media_id)
+
+    picked.sort(key=lambda entry: entry[1].captured_at.timestamp() if entry[1].captured_at else 0.0)
+    return [
+        {
+            "name": str(item.spot_name or "")[:16],
+            "lat": float(item.lat),
+            "lng": float(item.lng),
+            "photo_path": str(img_p),
+        }
+        for _score, item, img_p in picked
+    ]
 
 
 def _select_outro_wall_items(
@@ -834,6 +999,7 @@ def run_pipeline(
             api_key=config.gemini_api_key,
             model_chain=[config.gemini_model] if config.gemini_model else None,
             trip_story_summary=config.trip_story_summary,
+            features_map=features_map,
         )
         maps_total = sum(float(m.duration_sec or 0.0) for m in edl.map_transitions)
         if is_auto_duration:
@@ -889,20 +1055,30 @@ def run_pipeline(
                 })
         effective_route_points = _filter_destination_route_points(effective_route_points)
 
+        curated_outro_pins = _select_outro_map_photo_pins(
+            candidates,
+            features_map,
+            selected_ids=selected_ids,
+            max_pins=30,
+        )
+
         outro_style_used = select_outro_style(
             requested_style=config.outro_style,
             used_styles=config.used_outro_styles,
-            has_map_route=len(effective_route_points) >= 2,
+            has_map_route=(len(curated_outro_pins) >= 2 or len(effective_route_points) >= 2),
         )
 
-        # Attach representative stop photos onto route points when rendering journey_map_recap
-        if outro_style_used == "journey_map_recap" and effective_route_points:
-            effective_route_points = _attach_photos_to_route_points(
-                effective_route_points,
-                candidates,
-                features_map,
-                max_photo_pins=8,
-            )
+        # Prefer curated geo-anchored photo pins for journey_map_recap; fallback to itinerary route points
+        if outro_style_used == "journey_map_recap":
+            if len(curated_outro_pins) >= 2:
+                effective_route_points = curated_outro_pins
+            elif effective_route_points:
+                effective_route_points = _attach_photos_to_route_points(
+                    effective_route_points,
+                    candidates,
+                    features_map,
+                    max_photo_pins=30,
+                )
 
         # Final safeguard: guarantee all rendered landmarks, map transitions & outro route names are Traditional Chinese
         translated_map = enforce_traditional_chinese_labels(
