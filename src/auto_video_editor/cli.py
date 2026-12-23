@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pace",
         choices=["relaxed", "balanced", "energetic"],
-        default="balanced",
+        default="energetic",
         help="Editing pace affecting average clip duration",
     )
     parser.add_argument("--title", default="Travel Highlights", help="Intro main title")

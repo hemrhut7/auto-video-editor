@@ -147,7 +147,7 @@ def main() -> int:
             min_assets_30s=3 if is_recap else 15,
             min_dynamic_duration_sec=60.0 if is_recap else 25.0,
             max_dynamic_duration_sec=90.0 if is_recap else 95.0,
-            pace=os.environ.get("PACE", "balanced"),  # type: ignore[arg-type]
+            pace=os.environ.get("PACE", "energetic"),  # type: ignore[arg-type]
             title=title,
             subtitle=subtitle,
             vision_backend=os.environ.get("VISION_BACKEND", "gcp"),  # type: ignore[arg-type]

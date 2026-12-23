@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .config import DEFAULT_GEMINI_FALLBACK_CHAIN, PipelineConfig
+from .config import DEFAULT_GEMINI_FALLBACK_CHAIN, PACE_MAP_TRANSITION_SECONDS, PipelineConfig
 from .duration import plan_duration, plan_dynamic_duration, resolve_auto_duration
 from .models import AudioPlan, MapTransition, MediaItem, MenuHighlightEntry, MusicTrack, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
@@ -290,6 +290,7 @@ def _build_map_transitions(
     min_distance_km: float = 10.0,
     max_distance_km: float = 300.0,
     max_region_radius_km: float = 350.0,
+    min_area_clips: int = 1,
     max_transitions: Optional[int] = None,
     duration_sec: float = 2.2,
     target_duration_sec: Optional[float] = None,
@@ -313,6 +314,45 @@ def _build_map_transitions(
             region_coords.append((float(m_obj.lat), float(m_obj.lng)))
     dest_center = _compute_destination_center(region_coords)
 
+    # Precompute per-clip area counts so single-photo locations (e.g. lone airplane/transit shot)
+    # do not trigger map transitions when min_area_clips > 1.
+    area_clip_counts: list[int] = [1] * len(edl.clips)
+    if min_area_clips > 1:
+        same_area_radius_km = min(8.0, float(min_distance_km) * 0.8)
+        clip_area_keys: list[str] = []
+        clip_coords: list[Optional[tuple[float, float]]] = []
+        clip_eligible: list[bool] = []
+        for i, clip in enumerate(edl.clips):
+            m_obj = media_map.get(clip.media_id)
+            lbl = sanitize_location_label(clip.landmark_label or (m_obj.spot_name if m_obj else None)) or ""
+            clip_area_keys.append((m_obj.cluster_id if m_obj and m_obj.cluster_id else None) or lbl)
+            if m_obj and m_obj.lat is not None and m_obj.lng is not None:
+                clip_coords.append((float(m_obj.lat), float(m_obj.lng)))
+            else:
+                clip_coords.append(None)
+            is_inf = bool(features_map and m_obj and _is_in_flight_media(m_obj, features_map.get(m_obj.media_id)))
+            clip_eligible.append(i not in teleport_outliers and not is_inf)
+
+        area_clip_counts = [0] * len(edl.clips)
+        for i in range(len(edl.clips)):
+            if not clip_eligible[i]:
+                continue
+            ak_i = clip_area_keys[i]
+            co_i = clip_coords[i]
+            cnt = 0
+            for j in range(len(edl.clips)):
+                if not clip_eligible[j]:
+                    continue
+                same_key = bool(ak_i and ak_i == clip_area_keys[j])
+                same_radius = bool(
+                    co_i is not None
+                    and clip_coords[j] is not None
+                    and _haversine_km(co_i[0], co_i[1], clip_coords[j][0], clip_coords[j][1]) <= same_area_radius_km
+                )
+                if same_key or same_radius:
+                    cnt += 1
+            area_clip_counts[i] = cnt
+
     candidates: list[MapTransition] = []
     candidate_metas: list[dict[str, Any]] = []
     visited_areas: set[str] = set()
@@ -321,6 +361,12 @@ def _build_map_transitions(
         (
             i for i in range(len(edl.clips))
             if i not in teleport_outliers
+            and area_clip_counts[i] >= min_area_clips
+            and not (
+                features_map
+                and media_map.get(edl.clips[i].media_id)
+                and _is_in_flight_media(media_map[edl.clips[i].media_id], features_map.get(edl.clips[i].media_id))
+            )
             and (
                 dest_center is None
                 or not (
@@ -350,6 +396,8 @@ def _build_map_transitions(
 
     for idx in range(len(edl.clips) - 1):
         if idx in teleport_outliers or (idx + 1) in teleport_outliers:
+            continue
+        if area_clip_counts[idx] < min_area_clips or area_clip_counts[idx + 1] < min_area_clips:
             continue
         c1, c2 = edl.clips[idx], edl.clips[idx + 1]
         m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
@@ -992,8 +1040,9 @@ def run_pipeline(
             media_map,
             map_bounds,
             min_distance_km=10.0,
+            min_area_clips=2,
             max_transitions=None,
-            duration_sec=2.2,
+            duration_sec=PACE_MAP_TRANSITION_SECONDS.get(config.pace, 2.2),
             target_duration_sec=target_duration,
             max_transition_ratio=0.15,
             api_key=config.gemini_api_key,
@@ -1055,17 +1104,23 @@ def run_pipeline(
                 })
         effective_route_points = _filter_destination_route_points(effective_route_points)
 
-        curated_outro_pins = _select_outro_map_photo_pins(
-            candidates,
-            features_map,
-            selected_ids=selected_ids,
-            max_pins=30,
+        is_recap_mode = config.highlight_mode == "trip_recap"
+        curated_outro_pins = (
+            _select_outro_map_photo_pins(
+                candidates,
+                features_map,
+                selected_ids=selected_ids,
+                max_pins=30,
+            )
+            if is_recap_mode
+            else []
         )
 
         outro_style_used = select_outro_style(
             requested_style=config.outro_style,
             used_styles=config.used_outro_styles,
             has_map_route=(len(curated_outro_pins) >= 2 or len(effective_route_points) >= 2),
+            allow_journey_map=is_recap_mode,
         )
 
         # Prefer curated geo-anchored photo pins for journey_map_recap; fallback to itinerary route points

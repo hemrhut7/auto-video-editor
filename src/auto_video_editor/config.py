@@ -16,6 +16,12 @@ PACE_AVG_SECONDS: dict[PaceType, float] = {
     "energetic": 1.5,
 }
 
+PACE_MAP_TRANSITION_SECONDS: dict[PaceType, float] = {
+    "relaxed": 2.6,
+    "balanced": 2.2,
+    "energetic": 1.6,
+}
+
 DEFAULT_GEMINI_FALLBACK_CHAIN: list[str] = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
@@ -70,7 +76,7 @@ class PipelineConfig:
     min_assets_30s: int = 15
     min_assets_60s: int = 30
     min_assets_90s: int = 50
-    pace: PaceType = "balanced"
+    pace: PaceType = "energetic"
     title: str = "Travel Highlights"
     subtitle: str = ""
     vision_backend: Literal["gcp", "local"] = "gcp"

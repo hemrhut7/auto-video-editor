@@ -478,6 +478,38 @@ def test_in_flight_photos_skip_map_transitions(tmp_path: Path):
     assert transitions[0].to_label == "金刀比羅宮"
 
 
+def test_map_transitions_skip_single_photo_locations(tmp_path: Path):
+    from PIL import Image
+    from auto_video_editor.pipeline import _build_map_transitions
+
+    pts = [
+        ("高松機場", 34.3405, 134.2755),    # lone first photo (no in-flight labels) -> count 1
+        ("栗林公園", 34.3299, 134.0439),    # Takamatsu area (~2.5 km from 高松港) -> count 2
+        ("高松港", 34.3527, 134.0481),      # Takamatsu area -> count 2
+        ("金刀比羅宮", 34.1840, 133.8094),  # Kotohira area -> count 2
+        ("金刀比羅宮", 34.1850, 133.8167),  # Kotohira area -> count 2
+        ("雲邊寺", 34.0564, 133.7085),      # lone pass-by photo -> count 1
+    ]
+    media_map = {}
+    clips = []
+    for i, (lbl, lat, lng) in enumerate(pts):
+        p = tmp_path / f"s{i}.jpg"
+        Image.new("RGB", (100, 100)).save(p)
+        mid = f"s{i}"
+        media_map[mid] = MediaItem(
+            media_id=mid, file_path=p, media_type="photo", width=100, height=100, lat=lat, lng=lng, spot_name=lbl
+        )
+        clips.append(EDLClip(media_id=mid, duration_sec=2.0, landmark_label=lbl))
+
+    edl = EditDecisionList(title="單張排除測試", music_id="none", target_duration_sec=60.0, clips=clips)
+    transitions = _build_map_transitions(edl, media_map, min_area_clips=2)
+    assert len(edl.clips) == 6
+    assert len(transitions) == 1
+    assert transitions[0].after_clip_index == 3
+    assert transitions[0].from_label == "高松港"
+    assert transitions[0].to_label == "金刀比羅宮"
+
+
 def test_landmark_badges_merge_consecutive_identical_labels_and_split_on_interlude(tmp_path: Path, monkeypatch):
     from PIL import Image
     from auto_video_editor.models import MapTransition
@@ -702,3 +734,40 @@ def test_select_outro_map_photo_pins_prefers_curated_excludes_inflight_and_sorts
     assert "台中機場" not in names
     # Chronological order of the 3 distinct curated destination photos
     assert names == ["栗林公園", "天使之路", "金刀比羅宮"]
+
+
+def test_defaults_energetic_pace_and_daily_blocks_journey_map_recap(tmp_path: Path):
+    from auto_video_editor.config import PACE_MAP_TRANSITION_SECONDS, PipelineConfig
+    from auto_video_editor.stages.renderer import select_outro_style
+
+    cfg = PipelineConfig(input_dir=tmp_path, output_dir=tmp_path)
+    assert cfg.pace == "energetic"
+    assert PACE_MAP_TRANSITION_SECONDS["energetic"] == 1.6
+    assert PACE_MAP_TRANSITION_SECONDS["energetic"] < PACE_MAP_TRANSITION_SECONDS["balanced"]
+
+    assert (
+        select_outro_style(
+            requested_style="journey_map_recap",
+            has_map_route=True,
+            allow_journey_map=False,
+        )
+        == "photo_wall_zoom_out"
+    )
+    used: list[str] = []
+    for _ in range(6):
+        picked = select_outro_style(
+            used_styles=used,
+            has_map_route=True,
+            allow_journey_map=False,
+        )
+        assert picked != "journey_map_recap"
+        used.append(picked)
+
+    assert (
+        select_outro_style(
+            requested_style="journey_map_recap",
+            has_map_route=True,
+            allow_journey_map=True,
+        )
+        == "journey_map_recap"
+    )

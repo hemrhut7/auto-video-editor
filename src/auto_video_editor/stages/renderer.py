@@ -1665,16 +1665,18 @@ def select_outro_style(
     requested_style: str = "",
     used_styles: Optional[list[str]] = None,
     has_map_route: bool = False,
+    allow_journey_map: bool = True,
 ) -> str:
     """
     Pick one of the 4 outro styles:
-    - Respects explicit requested_style (falling back to photo_wall_zoom_out if journey_map_recap lacks route points).
+    - Respects explicit requested_style (falling back to photo_wall_zoom_out if journey_map_recap is disallowed or lacks route points).
     - Otherwise rotates through eligible styles without repeating within each cycle or back-to-back.
     """
-    eligible = [s for s in OUTRO_STYLES if s != "journey_map_recap" or has_map_route]
+    map_allowed = bool(has_map_route and allow_journey_map)
+    eligible = [s for s in OUTRO_STYLES if s != "journey_map_recap" or map_allowed]
     req = str(requested_style or "").strip().lower()
     if req in OUTRO_STYLES:
-        if req == "journey_map_recap" and not has_map_route:
+        if req == "journey_map_recap" and not map_allowed:
             return "photo_wall_zoom_out"
         return req
 
