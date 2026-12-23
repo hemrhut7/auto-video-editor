@@ -1081,17 +1081,14 @@ def _make_map_transition_clip(
     base_w = int(round(target_w * oversample))
     base_h = int(round(target_h * oversample))
 
-    all_points: list[tuple[float, float]] = [
+    active_points: list[tuple[float, float]] = [
         (transition.from_lat, transition.from_lng),
         (transition.to_lat, transition.to_lng),
     ]
-    for seg in (transition.previous_segments or []):
-        if len(seg) >= 4:
-            all_points.append((float(seg[0]), float(seg[1])))
-            all_points.append((float(seg[2]), float(seg[3])))
 
+    # Frame zoom & center strictly on the active segment so distant history legs never zoom the map out.
     base_canvas, project_fn = _render_map_canvas(
-        all_points,
+        active_points,
         base_w,
         base_h,
         pal,
@@ -1106,14 +1103,19 @@ def _make_map_transition_clip(
 
     static_oversampled = base_canvas.convert("RGBA")
 
-    # Draw previous cumulative path segments as subtle muted dashed arcs
+    # Draw previous cumulative path segments as subtle muted dashed arcs (skipping far off-screen legs)
     if transition.previous_segments:
         prev_draw = ImageDraw.Draw(static_oversampled, "RGBA")
+        margin = max(base_w, base_h) * 1.5
         for seg in transition.previous_segments:
             if len(seg) < 4:
                 continue
             sp1 = project_fn(float(seg[0]), float(seg[1]))
             sp2 = project_fn(float(seg[2]), float(seg[3]))
+            in1 = (-margin <= sp1[0] <= base_w + margin) and (-margin <= sp1[1] <= base_h + margin)
+            in2 = (-margin <= sp2[0] <= base_w + margin) and (-margin <= sp2[1] <= base_h + margin)
+            if not (in1 or in2):
+                continue
             prev_arc = _sample_arc_points(sp1, sp2, steps=36, bend=0.14)
             _draw_dashed_polyline(prev_draw, prev_arc, fill=(96, 102, 114, 155), width=5, dash_len=14.0, gap_len=12.0)
             prev_draw.ellipse([(sp1[0] - 7, sp1[1] - 7), (sp1[0] + 7, sp1[1] + 7)], fill=(96, 102, 114, 195))

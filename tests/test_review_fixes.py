@@ -373,3 +373,73 @@ def test_build_map_transitions_cross_area_threshold_no_ping_pong_and_ratio_cap(t
     assert drawn_texts and drawn_texts[-1] == "47 km"
     assert not any("旅途移動" in t or "時段" in t for t in drawn_texts)
     clip.close()
+
+
+def test_map_transition_frames_active_segment_only_and_filters_origin_airport(tmp_path: Path, monkeypatch):
+    from PIL import Image
+    from auto_video_editor.models import MapTransition
+    from auto_video_editor.pipeline import _build_map_transitions, _filter_destination_route_points
+    from auto_video_editor.stages import renderer as renderer_mod
+
+    # 1. _make_map_transition_clip must frame _render_map_canvas strictly on active (from, to) points
+    captured_pts = []
+    orig_render_canvas = renderer_mod._render_map_canvas
+
+    def spy_canvas(points, *args, **kwargs):
+        captured_pts.append(list(points))
+        return orig_render_canvas(points, *args, **kwargs)
+
+    monkeypatch.setattr(renderer_mod, "_render_map_canvas", spy_canvas)
+
+    clip = renderer_mod._make_map_transition_clip(
+        MapTransition(
+            after_clip_index=1,
+            from_lat=34.2142,
+            from_lng=134.0156,
+            to_lat=34.3299,
+            to_lng=134.0439,
+            from_label="高松機場",
+            to_label="栗林公園",
+            distance_km=13.1,
+            duration_sec=1.5,
+            previous_segments=[[24.2647, 120.6206, 34.2142, 134.0156]],  # 1,655 km RMQ -> TAK leg
+        ),
+        target_w=360,
+        target_h=640,
+        map_tile_source="offline",
+    )
+    clip.close()
+    assert len(captured_pts) == 1
+    assert captured_pts[0] == [(34.2142, 134.0156), (34.3299, 134.0439)]
+
+    # 2. _build_map_transitions skips distant RMQ -> TAK jump while keeping local Kagawa transition & keeping clip
+    pts = [
+        ("臺中國際機場", 24.2647, 120.6206),
+        ("高松機場", 34.2142, 134.0156),
+        ("栗林公園", 34.3299, 134.0439),
+        ("金刀比羅宮", 34.1840, 133.8094),
+    ]
+    media_map = {}
+    clips = []
+    for i, (lbl, lat, lng) in enumerate(pts):
+        p = tmp_path / f"k{i}.jpg"
+        Image.new("RGB", (100, 100)).save(p)
+        mid = f"k{i}"
+        media_map[mid] = MediaItem(
+            media_id=mid, file_path=p, media_type="photo", width=100, height=100, lat=lat, lng=lng, spot_name=lbl
+        )
+        clips.append(EDLClip(media_id=mid, duration_sec=2.0, landmark_label=lbl))
+
+    edl = EditDecisionList(title="高松測試", music_id="none", target_duration_sec=60.0, clips=clips)
+    transitions = _build_map_transitions(edl, media_map)
+    assert len(edl.clips) == 4  # airport clip remains in the video
+    assert all(t.distance_km < 300.0 for t in transitions)
+    assert all("臺中" not in t.from_label and "臺中" not in t.to_label for t in transitions)
+    assert any(t.from_label == "高松機場" and t.to_label == "栗林公園" for t in transitions)
+
+    # 3. _filter_destination_route_points removes RMQ from outro route while keeping all 3 Kagawa stops
+    raw_route = [{"name": n, "lat": lat, "lng": lng} for n, lat, lng in pts] + [
+        {"name": "臺中國際機場", "lat": 24.2647, "lng": 120.6206}
+    ]
+    filtered = _filter_destination_route_points(raw_route)
+    assert [p["name"] for p in filtered] == ["高松機場", "栗林公園", "金刀比羅宮"]

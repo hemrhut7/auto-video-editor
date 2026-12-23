@@ -191,12 +191,52 @@ def _validate_map_transitions_with_ai(
     return None
 
 
+def _compute_destination_center(coords: list[tuple[float, float]]) -> Optional[tuple[float, float]]:
+    """Return median (lat, lng) as outlier-resistant destination center when >= 3 points exist."""
+    valid = [(float(lat), float(lng)) for lat, lng in coords if lat is not None and lng is not None]
+    if len(valid) < 3:
+        return None
+    lats = sorted(p[0] for p in valid)
+    lngs = sorted(p[1] for p in valid)
+    mid = len(valid) // 2
+    return (lats[mid], lngs[mid])
+
+
+def _filter_destination_route_points(
+    route_points: list[dict[str, Any]],
+    max_radius_km: float = 350.0,
+) -> list[dict[str, Any]]:
+    """Exclude far-away origin/return outliers (e.g. departure airport) from map overview routes."""
+    if not route_points or len(route_points) < 3:
+        return list(route_points or [])
+    coords = []
+    for p in route_points:
+        try:
+            coords.append((float(p["lat"]), float(p["lng"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    center = _compute_destination_center(coords)
+    if center is None:
+        return list(route_points)
+    filtered = []
+    for p in route_points:
+        try:
+            lat, lng = float(p["lat"]), float(p["lng"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if _haversine_km(lat, lng, center[0], center[1]) <= max_radius_km:
+            filtered.append(p)
+    return filtered if len(filtered) >= 2 else list(route_points)
+
+
 def _build_map_transitions(
     edl,
     media_map: dict,
     bounds: Optional[dict[str, float]] = None,
     *,
     min_distance_km: float = 10.0,
+    max_distance_km: float = 300.0,
+    max_region_radius_km: float = 350.0,
     max_transitions: Optional[int] = None,
     duration_sec: float = 2.2,
     target_duration_sec: Optional[float] = None,
@@ -210,12 +250,38 @@ def _build_map_transitions(
         return []
     teleport_outliers = _detect_teleport_clip_indices(edl.clips, media_map, min_jump_km=min_distance_km)
 
+    region_coords: list[tuple[float, float]] = []
+    for i, clip in enumerate(edl.clips):
+        if i in teleport_outliers:
+            continue
+        m_obj = media_map.get(clip.media_id)
+        if m_obj and m_obj.lat is not None and m_obj.lng is not None:
+            region_coords.append((float(m_obj.lat), float(m_obj.lng)))
+    dest_center = _compute_destination_center(region_coords)
+
     candidates: list[MapTransition] = []
     candidate_metas: list[dict[str, Any]] = []
     visited_areas: set[str] = set()
 
     first_valid_idx = next(
-        (i for i in range(len(edl.clips)) if i not in teleport_outliers),
+        (
+            i for i in range(len(edl.clips))
+            if i not in teleport_outliers
+            and (
+                dest_center is None
+                or not (
+                    media_map.get(edl.clips[i].media_id)
+                    and media_map.get(edl.clips[i].media_id).lat is not None
+                    and media_map.get(edl.clips[i].media_id).lng is not None
+                )
+                or _haversine_km(
+                    media_map[edl.clips[i].media_id].lat,
+                    media_map[edl.clips[i].media_id].lng,
+                    dest_center[0],
+                    dest_center[1],
+                ) <= max_region_radius_km
+            )
+        ),
         None,
     )
     if first_valid_idx is not None:
@@ -237,6 +303,11 @@ def _build_map_transitions(
             continue
         if bounds is not None and not (_in_bounds(m1.lat, m1.lng, bounds) and _in_bounds(m2.lat, m2.lng, bounds)):
             continue
+        if dest_center is not None and (
+            _haversine_km(m1.lat, m1.lng, dest_center[0], dest_center[1]) > max_region_radius_km
+            or _haversine_km(m2.lat, m2.lng, dest_center[0], dest_center[1]) > max_region_radius_km
+        ):
+            continue
         from_lbl = sanitize_location_label(c1.landmark_label or m1.spot_name) or ""
         to_lbl = sanitize_location_label(c2.landmark_label or m2.spot_name) or ""
         from_area = (m1.cluster_id or from_lbl)
@@ -246,7 +317,7 @@ def _build_map_transitions(
             continue
 
         dist = _haversine_km(m1.lat, m1.lng, m2.lat, m2.lng)
-        if dist < min_distance_km:
+        if dist < min_distance_km or dist > max_distance_km:
             continue
 
         t1 = _clip_ts_sec(m1)
@@ -816,6 +887,7 @@ def run_pipeline(
                     "lat": float(m_item.lat),
                     "lng": float(m_item.lng),
                 })
+        effective_route_points = _filter_destination_route_points(effective_route_points)
 
         outro_style_used = select_outro_style(
             requested_style=config.outro_style,

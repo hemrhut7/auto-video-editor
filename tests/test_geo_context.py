@@ -262,8 +262,8 @@ def test_area_clustering_merges_same_area_and_never_broadcasts_vision_shops(tmp_
         "o1": VisionFeatures(media_id="o1", landmarks=["烘焙甜點"]),
     }
 
-    def fake_reverse(lat: float, lng: float) -> str:
-        return "小樽市" if lng < 141.1 else "札幌市"
+    def fake_reverse(lat: float, lng: float, cache: dict) -> tuple[str, bool]:
+        return ("小樽市" if lng < 141.1 else "札幌市"), False
 
     monkeypatch.setattr(gc, "_reverse_geocode_nominatim", fake_reverse)
 
@@ -273,7 +273,7 @@ def test_area_clustering_merges_same_area_and_never_broadcasts_vision_shops(tmp_
         spots=[],
         radius_m=400.0,
         area_radius_m=2500.0,
-        enable_reverse_geocode=True,
+        enable_geocode=True,
     )
     assert len(clusters) == 2
     assert items[0].cluster_id == items[1].cluster_id
