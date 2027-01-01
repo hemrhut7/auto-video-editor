@@ -708,6 +708,43 @@ def resolve_pending_dates(
     return sorted(pending)
 
 
+def resolve_non_overwrite_doc_id(
+    db: Any,
+    trip_id: str,
+    base_doc_id: str,
+) -> tuple[str, Optional[int]]:
+    """
+    When NO_OVERWRITE=1 is enabled without an explicit OUTPUT_DOC_ID, pick the next
+    available versioned document ID ({base_doc_id}_v2, _v3, ...) if {base_doc_id}
+    already exists with status == 'ready'.
+    """
+    clean_base = str(base_doc_id or "").strip() or TRIP_RECAP_DOC_ID
+    highlights_col = db.collection("trips").document(trip_id).collection("dailyHighlights")
+    try:
+        snap = highlights_col.document(clean_base).get()
+        if not getattr(snap, "exists", False):
+            return clean_base, None
+        data = snap.to_dict() or {}
+        if data.get("status") != "ready" and not data.get("storagePath"):
+            return clean_base, None
+    except Exception:
+        return clean_base, None
+
+    for ver in range(2, 100):
+        candidate = f"{clean_base}_v{ver}"
+        try:
+            c_snap = highlights_col.document(candidate).get()
+            if not getattr(c_snap, "exists", False):
+                return candidate, ver
+            c_data = c_snap.to_dict() or {}
+            if c_data.get("status") != "ready" and not c_data.get("storagePath"):
+                return candidate, ver
+        except Exception:
+            return candidate, ver
+    fallback_id = f"{clean_base}_{int(time.time())}"
+    return fallback_id, None
+
+
 def publish_highlight_result(
     db: Any,
     storage_client: Any,
@@ -723,16 +760,23 @@ def publish_highlight_result(
     scanned_storage_paths: Optional[list[str]] = None,
     scanned_quote_ids: Optional[list[str]] = None,
     scanned_menu_ids: Optional[list[str]] = None,
+    suppress_push: bool = False,
+    skip_state_update: bool = False,
+    version_number: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Stage 6: Upload rendered highlight video to trips/{tripId}/highlights/{target_date}.mp4
     over GCP internal network and write /trips/{tripId}/dailyHighlights/{target_date}.
     If deferred, record status='deferred' without uploading a video.
-    When kind == 'trip_recap', never overwrites daily highlights to 'merged' and never pollutes '_state'.
+    When kind == 'trip_recap' or skip_state_update == True, never overwrites daily highlights
+    to 'merged' and never pollutes '_state'.
     """
     highlights_col = db.collection("trips").document(trip_id).collection("dailyHighlights")
     now_ms = int(time.time() * 1000)
-    is_recap = (str(kind or "daily").strip().lower() == "trip_recap") or (target_date == TRIP_RECAP_DOC_ID)
+    is_recap = (
+        str(kind or "daily").strip().lower() == "trip_recap"
+        or str(target_date).startswith(TRIP_RECAP_DOC_ID)
+    )
     effective_kind = "trip_recap" if is_recap else "daily"
 
     if report.status == "deferred" or not report.output_video_path:
@@ -746,6 +790,8 @@ def publish_highlight_result(
             "requiredMinAssets": report.required_min_assets,
             "updatedAtMs": now_ms,
         }
+        if suppress_push:
+            doc_payload["suppressPush"] = True
         highlights_col.document(target_date).set(doc_payload, merge=True)
         return doc_payload
 
@@ -757,7 +803,7 @@ def publish_highlight_result(
 
     final_title = (report.title or "").strip() or title
     final_subtitle = (report.subtitle or "").strip() or subtitle
-    doc_payload = {
+    doc_payload: dict[str, Any] = {
         "dateKey": target_date,
         "kind": effective_kind,
         "coveredDates": covered_dates,
@@ -780,9 +826,13 @@ def publish_highlight_result(
         "scannedStoragePaths": list(scanned_storage_paths or []),
         "updatedAtMs": now_ms,
     }
+    if suppress_push:
+        doc_payload["suppressPush"] = True
+    if version_number is not None:
+        doc_payload["version"] = int(version_number)
     highlights_col.document(target_date).set(doc_payload, merge=True)
 
-    if is_recap:
+    if is_recap or skip_state_update:
         return doc_payload
 
     # Mark previously deferred dates as merged into this highlight

@@ -17,8 +17,13 @@ from .stages.firebase_source import (
     load_highlight_state,
     load_trip_visual_config,
     publish_highlight_result,
+    resolve_non_overwrite_doc_id,
     resolve_pending_dates,
 )
+
+
+def _is_truthy_env(val: str) -> bool:
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _is_iso_date(val: str) -> bool:
@@ -44,7 +49,10 @@ def resolve_cloud_run_dates(
     """
     explicit_dates = sorted({d.strip() for d in target_dates_env.split(",") if d.strip()})
     clean_target = target_date_env.strip()
-    is_recap = str(highlight_mode or "daily").strip().lower() == "trip_recap" or clean_target == TRIP_RECAP_DOC_ID
+    is_recap = (
+        str(highlight_mode or "daily").strip().lower() == "trip_recap"
+        or clean_target.startswith(TRIP_RECAP_DOC_ID)
+    )
     if explicit_dates:
         primary_date = clean_target or (TRIP_RECAP_DOC_ID if is_recap else explicit_dates[-1])
         if is_recap or not _is_iso_date(primary_date):
@@ -67,7 +75,7 @@ def main() -> int:
     target_date_env = os.environ.get("TARGET_DATE", "").strip()
     target_dates_env = os.environ.get("TARGET_DATES", "").strip()
     highlight_mode = os.environ.get("HIGHLIGHT_MODE", "daily").strip().lower()
-    if target_date_env == TRIP_RECAP_DOC_ID:
+    if target_date_env.startswith(TRIP_RECAP_DOC_ID):
         highlight_mode = "trip_recap"
     is_recap = highlight_mode == "trip_recap"
 
@@ -87,10 +95,36 @@ def main() -> int:
         target_dates_env=target_dates_env,
         highlight_mode=highlight_mode,
     )
-    force_reinclude = is_recap or os.environ.get("FORCE_REINCLUDE", "").strip().lower() in ("1", "true", "yes")
+
+    output_doc_id_env = os.environ.get("OUTPUT_DOC_ID", "").strip()
+    no_overwrite = _is_truthy_env(os.environ.get("NO_OVERWRITE", ""))
+    suppress_push = _is_truthy_env(os.environ.get("SUPPRESS_PUSH", ""))
+    skip_state_env = os.environ.get("SKIP_STATE_UPDATE", "").strip()
+    skip_state_update = (
+        _is_truthy_env(skip_state_env)
+        if skip_state_env
+        else bool(output_doc_id_env or no_overwrite)
+    )
+
+    version_number: int | None = None
+    if output_doc_id_env:
+        output_doc_id = output_doc_id_env
+    elif no_overwrite:
+        output_doc_id, version_number = resolve_non_overwrite_doc_id(db, trip_id, target_date)
+    else:
+        output_doc_id = target_date
+
+    target_duration_raw = os.environ.get("TARGET_DURATION", "").strip()
+    explicit_target_duration: float | None = None
+    if target_duration_raw:
+        parsed_dur = float(target_duration_raw)
+        if parsed_dur > 0:
+            explicit_target_duration = parsed_dur
+
+    force_reinclude = is_recap or _is_truthy_env(os.environ.get("FORCE_REINCLUDE", ""))
     use_incremental = (not target_dates_env.strip()) and (not force_reinclude) and (not is_recap)
     exclude_consumed = not force_reinclude
-    highlight_state = load_highlight_state(db, trip_id, exclude_date_key=target_date)
+    highlight_state = load_highlight_state(db, trip_id, exclude_date_key=output_doc_id)
 
     parsed_dates: list[date] = []
     for ds in covered_dates:
@@ -99,13 +133,18 @@ def main() -> int:
         except ValueError:
             continue
     date_label = format_date_range_label(parsed_dates) or target_date
-    title = os.environ.get("HIGHLIGHT_TITLE", "").strip() or date_label
+    title_suffix = os.environ.get("TITLE_SUFFIX", "").strip()
+    if not title_suffix and version_number is not None and version_number >= 2:
+        title_suffix = f"(v{version_number})"
+    base_title = os.environ.get("HIGHLIGHT_TITLE", "").strip() or date_label
+    title = f"{base_title} {title_suffix}".strip() if title_suffix and title_suffix not in base_title else base_title
     subtitle = os.environ.get("HIGHLIGHT_SUBTITLE", "").strip() or date_label
 
     scenic_raw = os.environ.get("SCENIC_RATIO", "").strip()
     scenic_ratio = float(scenic_raw) if scenic_raw else None
     enable_decision_raw = os.environ.get("ENABLE_DECISION_CURATION", "true").strip().lower()
     enable_decision_curation = enable_decision_raw not in ("0", "false", "no", "off")
+    trip_days = len(covered_dates) if covered_dates else None
 
     with tempfile.TemporaryDirectory(prefix="highlight_job_") as tmp_root:
         tmp_path = Path(tmp_root)
@@ -143,10 +182,13 @@ def main() -> int:
         config = PipelineConfig(
             input_dir=tmp_path,
             output_dir=output_dir,
-            target_duration_sec=None,  # Auto 30/60/90s or defer (<15); trip_recap uses 60-90s & min 3 assets
-            min_assets_30s=3 if is_recap else 15,
-            min_dynamic_duration_sec=60.0 if is_recap else 25.0,
-            max_dynamic_duration_sec=90.0 if is_recap else 95.0,
+            target_duration_sec=explicit_target_duration,
+            min_assets_30s=3 if is_recap else 10,
+            trip_days=trip_days,
+            seconds_per_day=18.0,
+            duration_variance_ratio=0.20,
+            baseline_assets_per_day=12.0,
+            min_map_area_clips=4,
             pace=os.environ.get("PACE", "energetic"),  # type: ignore[arg-type]
             title=title,
             subtitle=subtitle,
@@ -193,12 +235,15 @@ def main() -> int:
         source.load_media = _load_and_dump_quotes  # type: ignore[method-assign]
         report = run_pipeline(config, media_source=source)
 
+        if title_suffix and report.title and title_suffix not in report.title:
+            report.title = f"{report.title} {title_suffix}".strip()
+
         result_doc = publish_highlight_result(
             db=db,
             storage_client=storage_client,
             bucket_name=bucket_name,
             trip_id=trip_id,
-            target_date=target_date,
+            target_date=output_doc_id,
             covered_dates=covered_dates,
             report=report,
             title=title,
@@ -207,8 +252,11 @@ def main() -> int:
             scanned_storage_paths=source.scanned_storage_paths,
             scanned_quote_ids=source.scanned_quote_ids,
             scanned_menu_ids=source.scanned_menu_ids,
+            suppress_push=suppress_push,
+            skip_state_update=skip_state_update,
+            version_number=version_number,
         )
-        print(f"[CloudRun] Completed for {trip_id} ({target_date}): {json.dumps(result_doc, ensure_ascii=False)}")
+        print(f"[CloudRun] Completed for {trip_id} ({output_doc_id}): {json.dumps(result_doc, ensure_ascii=False)}")
     return 0
 
 

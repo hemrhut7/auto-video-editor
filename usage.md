@@ -93,6 +93,12 @@ The container entrypoint (`python -m auto_video_editor.cloud_run`) is driven by 
 | `TARGET_DATE` | No | Target `YYYY-MM-DD` (or `trip_recap`); defaults to current date |
 | `TARGET_DATES` | No | Comma-separated `YYYY-MM-DD` list to override pending date resolution |
 | `HIGHLIGHT_MODE` | No | `daily` (default) or `trip_recap` |
+| `TARGET_DURATION` | No | Explicit target duration in seconds (overrides automatic `days * 18s ±20%` scaling) |
+| `OUTPUT_DOC_ID` | No | Custom Firestore doc ID & GCS filename stem (e.g., `trip_recap_90s`) to avoid overwriting |
+| `NO_OVERWRITE` | No | Set `1` / `true` to auto-append version suffix (`_v2`, `_v3`...) if target doc already exists |
+| `TITLE_SUFFIX` | No | Optional suffix appended to the highlight title (defaults to `(vN)` when auto-versioned) |
+| `SUPPRESS_PUSH` | No | Set `1` / `true` to write `suppressPush: true` (shows in UI, skips FCM push notification) |
+| `SKIP_STATE_UPDATE` | No | Set `1` / `true` to skip updating `_state` (defaults to `true` when `NO_OVERWRITE` or `OUTPUT_DOC_ID` is set) |
 | `FORCE_REINCLUDE` | No | Set `1` / `true` to include previously used assets |
 | `GEMINI_API_KEY` | Recommended | Gemini API key for Stage 3 director and video selector |
 | `GEMINI_API_KEY_FREE` | Optional | Free-tier Gemini API key for decision curation |

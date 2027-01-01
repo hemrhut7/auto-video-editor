@@ -73,9 +73,14 @@ class PipelineConfig:
     input_dir: Path
     output_dir: Path
     target_duration_sec: Optional[float] = None
-    min_assets_30s: int = 15
+    min_assets_30s: int = 10
     min_assets_60s: int = 30
     min_assets_90s: int = 50
+    trip_days: Optional[int] = None
+    seconds_per_day: float = 18.0
+    duration_variance_ratio: float = 0.20
+    baseline_assets_per_day: float = 12.0
+    min_map_area_clips: int = 4
     pace: PaceType = "energetic"
     title: str = "Travel Highlights"
     subtitle: str = ""

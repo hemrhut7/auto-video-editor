@@ -60,26 +60,58 @@ def plan_duration(
     )
 
 
+def resolve_day_scaled_duration_bounds(
+    days: int,
+    available_count: int,
+    *,
+    seconds_per_day: float = 18.0,
+    variance_ratio: float = 0.20,
+    baseline_assets_per_day: float = 12.0,
+) -> tuple[float, float, float]:
+    """
+    Compute (desired_sec, min_sec, max_sec) from trip day count and deduplicated asset density.
+    Base = max(1, days) * seconds_per_day (no hard upper cap).
+    Density adjusts linearly within [-variance_ratio, +variance_ratio] around baseline_assets_per_day.
+    """
+    effective_days = max(1, int(days))
+    base_sec = float(effective_days) * float(seconds_per_day)
+    var = max(0.0, min(0.5, float(variance_ratio)))
+    min_sec = round(base_sec * (1.0 - var), 2)
+    max_sec = round(base_sec * (1.0 + var), 2)
+    baseline = max(1.0, float(baseline_assets_per_day))
+    density = max(0.0, float(available_count)) / float(effective_days)
+    factor = max(-1.0, min(1.0, (density - baseline) / baseline))
+    desired_sec = round(base_sec * (1.0 + factor * var), 2)
+    desired_sec = round(min(max_sec, max(min_sec, desired_sec)), 2)
+    return desired_sec, min_sec, max_sec
+
+
 def plan_dynamic_duration(
     candidates: list[MediaItem],
     features: dict[str, VisionFeatures],
     pace: PaceType = "balanced",
-    min_assets: int = 15,
-    min_duration_sec: float = 25.0,
-    max_duration_sec: float = 95.0,
+    min_assets: int = 10,
+    min_duration_sec: float = 14.4,
+    max_duration_sec: float = 21.6,
     estimated_map_transitions: int = 0,
+    target_hint_sec: Optional[float] = None,
 ) -> Optional[DurationPlan]:
     """
-    Scheme A dynamic duration planner (25s-95s):
-    Smoothly sizes clip count to candidate pool, then sums photo pace durations +
-    planned video segment lengths (3-6s or <3s full) + map transitions within [25s, 95s].
+    Day-scaled dynamic duration planner:
+    Sizes clip count to target_hint_sec (or candidate pool), then sums photo pace durations +
+    planned video segment lengths + map transitions within [min_duration_sec, max_duration_sec].
     """
     n = len(candidates)
     if n < min_assets:
         return None
 
     avg_clip_sec = PACE_AVG_SECONDS[pace]
-    target_clip_count = max(min(12, n), min(min(34, n), round(n * 0.7)))
+    if target_hint_sec is not None and target_hint_sec > 0:
+        desired_clips = max(3, round(float(target_hint_sec) / avg_clip_sec))
+        target_clip_count = min(n, desired_clips)
+    else:
+        max_clips_by_dur = max(12, math.ceil(float(max_duration_sec) / max(1.0, avg_clip_sec)))
+        target_clip_count = max(min(12, n), min(min(max_clips_by_dur, n), round(n * 0.7)))
 
     def _item_score(m: MediaItem) -> float:
         feat = features.get(m.media_id)
@@ -107,7 +139,8 @@ def plan_dynamic_duration(
         return sum(_item_dur(m) for m in pool) + maps_budget
 
     # Trim lowest-scoring photos first if natural sum exceeds max_duration_sec
-    while _total_sec(selected) > max_duration_sec and len(selected) > min(8, len(selected)):
+    min_keep_floor = min(len(selected), max(3, math.floor(float(min_duration_sec) / 4.5)))
+    while _total_sec(selected) > max_duration_sec and len(selected) > min_keep_floor:
         photo_idx = None
         for idx in range(len(selected) - 1, -1, -1):
             if selected[idx].media_type != "video":
@@ -120,7 +153,11 @@ def plan_dynamic_duration(
 
     final_count = len(selected)
     raw_total = _total_sec(selected)
-    target_duration_sec = round(min(max_duration_sec, max(min_duration_sec, raw_total)), 2)
+    if target_hint_sec is not None and target_hint_sec > 0:
+        blended = (raw_total * 0.5) + (float(target_hint_sec) * 0.5)
+        target_duration_sec = round(min(max_duration_sec, max(min_duration_sec, blended)), 2)
+    else:
+        target_duration_sec = round(min(max_duration_sec, max(min_duration_sec, raw_total)), 2)
 
     min_clips = max(1, final_count - 1)
     max_clips = min(n, max(final_count, final_count + 2))

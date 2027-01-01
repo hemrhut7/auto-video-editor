@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import DEFAULT_GEMINI_FALLBACK_CHAIN, PACE_MAP_TRANSITION_SECONDS, PipelineConfig
-from .duration import plan_duration, plan_dynamic_duration, resolve_auto_duration
+from .duration import (
+    plan_duration,
+    plan_dynamic_duration,
+    resolve_auto_duration,
+    resolve_day_scaled_duration_bounds,
+)
 from .models import AudioPlan, MapTransition, MediaItem, MenuHighlightEntry, MusicTrack, PipelineReport
 from .stages.audio import analyze_audio_and_snap_edl
 from .stages.decision_curator import DecisionCurator
@@ -809,9 +814,25 @@ def run_pipeline(
         # Stage 2a: Pre-filter deduplication & blur removal
         deduped, precomputed = deduplicate_and_filter(raw_items, min_keep=min(3, len(raw_items)))
 
-        # Resolve initial target duration (auto dynamic 25s-95s or explicit) & early defer check
+        # Resolve initial target duration (unified days * 18s ±20% or explicit) & early defer check
         is_auto_duration = config.target_duration_sec is None
         target_duration = config.target_duration_sec
+        if config.trip_days is not None and int(config.trip_days) >= 1:
+            effective_days = int(config.trip_days)
+        else:
+            distinct_dates = {
+                m.captured_at.date().isoformat()
+                for m in deduped
+                if getattr(m, "captured_at", None) is not None
+            }
+            effective_days = max(1, len(distinct_dates))
+        dyn_desired_sec, dyn_min_sec, dyn_max_sec = resolve_day_scaled_duration_bounds(
+            days=effective_days,
+            available_count=len(deduped),
+            seconds_per_day=config.seconds_per_day,
+            variance_ratio=config.duration_variance_ratio,
+            baseline_assets_per_day=config.baseline_assets_per_day,
+        )
         if is_auto_duration:
             if len(deduped) < config.min_assets_30s:
                 return _write_deferred_report(
@@ -823,14 +844,8 @@ def run_pipeline(
                     total_raw_media=len(raw_items),
                     deduplicated_candidates=len(deduped),
                 )
-            seed_target = resolve_auto_duration(
-                available_count=len(deduped),
-                min_assets_30s=config.min_assets_30s,
-                min_assets_60s=config.min_assets_60s,
-                min_assets_90s=config.min_assets_90s,
-            ) or 60.0
             duration_plan = plan_duration(
-                target_duration_sec=max(45.0, seed_target),
+                target_duration_sec=dyn_desired_sec,
                 available_count=len(deduped),
                 pace=config.pace,
             )
@@ -974,13 +989,21 @@ def run_pipeline(
             selector.analyze_videos(candidates, features_map, run_tmp_dir)
 
         if is_auto_duration:
+            dyn_desired_sec, dyn_min_sec, dyn_max_sec = resolve_day_scaled_duration_bounds(
+                days=effective_days,
+                available_count=len(candidates),
+                seconds_per_day=config.seconds_per_day,
+                variance_ratio=config.duration_variance_ratio,
+                baseline_assets_per_day=config.baseline_assets_per_day,
+            )
             dyn_plan = plan_dynamic_duration(
                 candidates=candidates,
                 features=features_map,
                 pace=config.pace,
                 min_assets=config.min_assets_30s,
-                min_duration_sec=config.min_dynamic_duration_sec,
-                max_duration_sec=config.max_dynamic_duration_sec,
+                min_duration_sec=dyn_min_sec,
+                max_duration_sec=dyn_max_sec,
+                target_hint_sec=dyn_desired_sec,
             )
             if dyn_plan is None:
                 return _write_deferred_report(
@@ -1040,7 +1063,7 @@ def run_pipeline(
             media_map,
             map_bounds,
             min_distance_km=10.0,
-            min_area_clips=2,
+            min_area_clips=max(1, int(config.min_map_area_clips)),
             max_transitions=None,
             duration_sec=PACE_MAP_TRANSITION_SECONDS.get(config.pace, 2.2),
             target_duration_sec=target_duration,
@@ -1054,7 +1077,7 @@ def run_pipeline(
         if is_auto_duration:
             natural_total = sum(c.duration_sec for c in edl.clips) + maps_total
             target_duration = round(
-                min(config.max_dynamic_duration_sec, max(config.min_dynamic_duration_sec, natural_total)),
+                min(dyn_max_sec, max(dyn_min_sec, natural_total)),
                 2,
             )
             edl.target_duration_sec = target_duration
@@ -1167,7 +1190,7 @@ def run_pipeline(
             map_tile_source=config.map_tile_source,
             map_tile_cache_dir=config.workspace_tmp_dir / "map_tiles",
             outro_wall_items=outro_wall_items,
-            outro_wall_duration_sec=config.outro_duration_sec,
+            outro_wall_duration_sec=(min(float(config.outro_duration_sec), 3.5) if float(target_duration or 0.0) <= 25.0 else config.outro_duration_sec),
             outro_style=outro_style_used,
             outro_route_points=effective_route_points,
         )
