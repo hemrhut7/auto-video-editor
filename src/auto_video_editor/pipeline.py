@@ -911,9 +911,11 @@ def run_pipeline(
         recommended_scenic_ratio: Optional[float] = None
         curator: Optional[DecisionCurator] = decision_curator
         decision_api_key = config.gemini_api_key_free or config.gemini_api_key
+        decision_fallback_key = config.gemini_api_key if (config.gemini_api_key_free and config.gemini_api_key and config.gemini_api_key_free != config.gemini_api_key) else None
         if curator is None and config.enable_decision_curation and decision_api_key:
             curator = DecisionCurator(
                 api_key=decision_api_key,
+                fallback_api_key=decision_fallback_key,
                 memorable_threshold=config.decision_memorable_threshold,
                 concurrency=config.decision_concurrency,
             )

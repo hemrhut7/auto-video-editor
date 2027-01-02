@@ -207,6 +207,29 @@ def test_decision_curator_recommend_scenic_ratio(tmp_path: Path):
     assert "scenic: 1 items (avg_score=95.0/100" in captured["payload"]["input"][0]["text"]
 
 
+def test_decision_curator_429_switches_to_paid_fallback_key():
+    seen_keys: list[str] = []
+
+    curator = DecisionCurator(
+        api_key="free-key",
+        fallback_api_key="paid-key",
+        retry_delay_sec=0.0,
+    )
+
+    def fake_send(payload, *, api_key=None):
+        seen_keys.append(str(api_key))
+        if api_key == "free-key":
+            return 429, "Free tier TPM exceeded"
+        return 200, {"answers": {"ratio_balanced": {"noul": 0.9}}}
+
+    curator._send_http_post = fake_send  # type: ignore[method-assign]
+    r1 = curator._call_decision_api([{"type": "text", "text": "a"}], {"q": {"type": "noul", "question": "ok?"}})
+    r2 = curator._call_decision_api([{"type": "text", "text": "b"}], {"q": {"type": "noul", "question": "ok?"}})
+    assert r1 is not None and r2 is not None
+    # First call hits 429 on free-key -> immediately retries on paid-key; second call stays on paid-key
+    assert seen_keys == ["free-key", "paid-key", "paid-key"]
+
+
 def test_pipeline_strict_junk_filtering_and_defer(tmp_path: Path):
     input_dir = tmp_path / "input"
     output_dir = tmp_path / "output"

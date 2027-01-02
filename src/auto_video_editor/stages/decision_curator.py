@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -244,8 +245,13 @@ class DecisionCurator:
         timeout_sec: float = 20.0,
         retry_delay_sec: float = 1.5,
         request_fn: Optional[Callable[[dict[str, Any]], tuple[int, Any]]] = None,
+        fallback_api_key: Optional[str] = None,
     ) -> None:
         self.api_key = api_key
+        clean_fallback = str(fallback_api_key or "").strip()
+        self.fallback_api_key: Optional[str] = clean_fallback if (clean_fallback and clean_fallback != api_key) else None
+        self._use_fallback = False
+        self._fallback_lock = threading.Lock()
         self.memorable_threshold = float(memorable_threshold)
         self.concurrency = max(1, int(concurrency))
         self.timeout_sec = float(timeout_sec)
@@ -265,16 +271,32 @@ class DecisionCurator:
         except Exception:
             return None
 
-    def _send_http_post(self, payload: dict[str, Any]) -> tuple[int, Any]:
+    def _get_active_api_key(self) -> tuple[str, bool]:
+        with self._fallback_lock:
+            if self._use_fallback and self.fallback_api_key:
+                return self.fallback_api_key, True
+            return self.api_key, False
+
+    def _activate_fallback(self) -> bool:
+        if not self.fallback_api_key:
+            return False
+        with self._fallback_lock:
+            if not self._use_fallback:
+                self._use_fallback = True
+                print("[DecisionCurator] Free-tier 429 rate limit hit; switching to paid GEMINI_API_KEY fallback.")
+            return True
+
+    def _send_http_post(self, payload: dict[str, Any], *, api_key: Optional[str] = None) -> tuple[int, Any]:
         if self._request_fn is not None:
             return self._request_fn(payload)
+        effective_key = api_key or self.api_key
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             DECISION_ENDPOINT,
             data=body,
             headers={
                 "Content-Type": "application/json",
-                "x-goog-api-key": self.api_key,
+                "x-goog-api-key": effective_key,
             },
             method="POST",
         )
@@ -302,11 +324,15 @@ class DecisionCurator:
             "input": input_items,
             "questions": questions,
         }
-        status, data = self._send_http_post(payload)
+        active_key, is_fallback = self._get_active_api_key()
+        status, data = self._send_http_post(payload, api_key=active_key)
+        if status == 429 and not is_fallback and self._activate_fallback():
+            active_key, is_fallback = self._get_active_api_key()
+            status, data = self._send_http_post(payload, api_key=active_key)
         if status in (429, 503):
             if self.retry_delay_sec > 0:
                 time.sleep(self.retry_delay_sec)
-            status, data = self._send_http_post(payload)
+            status, data = self._send_http_post(payload, api_key=active_key)
         if status < 200 or status >= 300 or not isinstance(data, dict):
             print(f"[DecisionCurator] fail-open on status={status}: {str(data)[:160]}")
             return None
