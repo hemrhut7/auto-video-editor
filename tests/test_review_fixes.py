@@ -546,6 +546,41 @@ def test_map_transitions_bridge_gpsless_clips_and_default_threshold(tmp_path: Pa
     assert transitions[0].to_label == "金刀比羅宮"
 
 
+def test_map_transitions_connected_components_chain_island_zones(tmp_path: Path):
+    from datetime import datetime
+    from PIL import Image
+    from auto_video_editor.pipeline import _build_map_transitions
+
+    # Takamatsu (3 clips) -> Shodoshima chained across 2 towns (Angel Road <-> Olive Park 7.8km <-> Kankakei 5.1km;
+    # Angel Road <-> Kankakei is 11.0km > 8km!) -> return to Takamatsu (> 45 min later).
+    pts = [
+        ("高松市", 34.3466, 134.0476, datetime(2026, 12, 16, 16, 0)),
+        ("栗林公園", 34.3299, 134.0439, datetime(2026, 12, 16, 17, 0)),
+        ("高松港", 34.3527, 134.0481, datetime(2026, 12, 17, 8, 30)),
+        ("土莊町", 34.4776, 134.1886, datetime(2026, 12, 17, 10, 30)),    # Angel Road
+        ("小豆島町", 34.4729, 134.2737, datetime(2026, 12, 17, 12, 30)),  # Olive Park (7.8km from Angel Road)
+        ("小豆島町", 34.5137, 134.3005, datetime(2026, 12, 17, 15, 30)),  # Kankakei (5.1km from Olive Park, 11km from Angel Road)
+        ("高松市", 34.3466, 134.0476, datetime(2026, 12, 17, 19, 30)),    # Return to Takamatsu (4h later)
+    ]
+    media_map = {}
+    clips = []
+    for i, (lbl, lat, lng, dt) in enumerate(pts):
+        p = tmp_path / f"cc{i}.jpg"
+        Image.new("RGB", (100, 100)).save(p)
+        mid = f"cc{i}"
+        media_map[mid] = MediaItem(
+            media_id=mid, file_path=p, media_type="photo", width=100, height=100,
+            lat=lat, lng=lng, spot_name=lbl, captured_at=dt,
+        )
+        clips.append(EDLClip(media_id=mid, duration_sec=2.0, landmark_label=lbl))
+
+    edl = EditDecisionList(title="連通區測試", music_id="none", target_duration_sec=90.0, clips=clips)
+    transitions = _build_map_transitions(edl, media_map, min_area_clips=3)
+    assert len(transitions) == 2
+    assert (transitions[0].from_label, transitions[0].to_label, transitions[0].after_clip_index) == ("高松港", "土莊町", 3)
+    assert (transitions[1].from_label, transitions[1].to_label, transitions[1].after_clip_index) == ("小豆島町", "高松市", 6)
+
+
 def test_landmark_badges_merge_consecutive_identical_labels_and_split_on_interlude(tmp_path: Path, monkeypatch):
     from PIL import Image
     from auto_video_editor.models import MapTransition

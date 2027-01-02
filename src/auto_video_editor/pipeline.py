@@ -319,89 +319,120 @@ def _build_map_transitions(
             region_coords.append((float(m_obj.lat), float(m_obj.lng)))
     dest_center = _compute_destination_center(region_coords)
 
-    # Precompute per-clip area counts so single-photo locations (e.g. lone airplane/transit shot)
-    # do not trigger map transitions when min_area_clips > 1.
-    area_clip_counts: list[int] = [1] * len(edl.clips)
-    if min_area_clips > 1:
-        same_area_radius_km = min(8.0, float(min_distance_km) * 0.8)
-        clip_area_keys: list[str] = []
-        clip_coords: list[Optional[tuple[float, float]]] = []
-        clip_eligible: list[bool] = []
-        for i, clip in enumerate(edl.clips):
-            m_obj = media_map.get(clip.media_id)
-            lbl = sanitize_location_label(clip.landmark_label or (m_obj.spot_name if m_obj else None)) or ""
-            clip_area_keys.append((m_obj.cluster_id if m_obj and m_obj.cluster_id else None) or lbl)
-            if m_obj and m_obj.lat is not None and m_obj.lng is not None:
-                clip_coords.append((float(m_obj.lat), float(m_obj.lng)))
-            else:
-                clip_coords.append(None)
-            is_inf = bool(features_map and m_obj and _is_in_flight_media(m_obj, features_map.get(m_obj.media_id)))
-            clip_eligible.append(i not in teleport_outliers and not is_inf)
+    # Build connected-component travel zones (Union-Find) so adjacent stops within same_area_radius_km
+    # (e.g. Angel Road <-> Olive Park 7.8km <-> Kankakei 5.1km on Shodoshima) chain into one zone
+    # without any trip-specific hardcoding.
+    same_area_radius_km = min(8.0, float(min_distance_km) * 0.8)
+    n_clips = len(edl.clips)
+    clip_area_keys: list[str] = []
+    clip_labels: list[str] = []
+    clip_coords: list[Optional[tuple[float, float]]] = []
+    clip_eligible: list[bool] = []
+    for i, clip in enumerate(edl.clips):
+        m_obj = media_map.get(clip.media_id)
+        lbl = sanitize_location_label(clip.landmark_label or (m_obj.spot_name if m_obj else None)) or ""
+        clip_labels.append(lbl)
+        clip_area_keys.append((m_obj.cluster_id if m_obj and m_obj.cluster_id else None) or lbl)
+        coord: Optional[tuple[float, float]] = None
+        if m_obj and m_obj.lat is not None and m_obj.lng is not None:
+            coord = (float(m_obj.lat), float(m_obj.lng))
+        clip_coords.append(coord)
+        is_inf = bool(features_map and m_obj and _is_in_flight_media(m_obj, features_map.get(m_obj.media_id)))
+        in_b = bool(coord is not None and (bounds is None or _in_bounds(coord[0], coord[1], bounds)))
+        in_reg = bool(
+            coord is not None
+            and (dest_center is None or _haversine_km(coord[0], coord[1], dest_center[0], dest_center[1]) <= max_region_radius_km)
+        )
+        clip_eligible.append(i not in teleport_outliers and not is_inf and in_b and in_reg)
 
-        area_clip_counts = [0] * len(edl.clips)
-        for i in range(len(edl.clips)):
-            if not clip_eligible[i]:
+    parent = list(range(n_clips))
+
+    def _uf_find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _uf_union(a: int, b: int) -> None:
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for i in range(n_clips):
+        if not clip_eligible[i]:
+            continue
+        ak_i = clip_area_keys[i]
+        co_i = clip_coords[i]
+        for j in range(i + 1, n_clips):
+            if not clip_eligible[j]:
                 continue
-            ak_i = clip_area_keys[i]
-            co_i = clip_coords[i]
-            cnt = 0
-            for j in range(len(edl.clips)):
-                if not clip_eligible[j]:
-                    continue
-                same_key = bool(ak_i and ak_i == clip_area_keys[j])
-                same_radius = bool(
-                    co_i is not None
-                    and clip_coords[j] is not None
-                    and _haversine_km(co_i[0], co_i[1], clip_coords[j][0], clip_coords[j][1]) <= same_area_radius_km
-                )
-                if same_key or same_radius:
-                    cnt += 1
-            area_clip_counts[i] = cnt
+            same_key = bool(ak_i and ak_i == clip_area_keys[j])
+            same_radius = bool(
+                co_i is not None
+                and clip_coords[j] is not None
+                and _haversine_km(co_i[0], co_i[1], clip_coords[j][0], clip_coords[j][1]) <= same_area_radius_km
+            )
+            if same_key or same_radius:
+                _uf_union(i, j)
+
+    comp_sizes: dict[int, int] = {}
+    comp_labels: dict[int, list[str]] = {}
+    for i in range(n_clips):
+        if not clip_eligible[i]:
+            continue
+        r = _uf_find(i)
+        comp_sizes[r] = comp_sizes.get(r, 0) + 1
+        lbl_i = clip_labels[i]
+        if lbl_i:
+            lbls = comp_labels.setdefault(r, [])
+            if lbl_i not in lbls and len(lbls) < 3:
+                lbls.append(lbl_i)
+
+    area_clip_counts: list[int] = [0] * n_clips
+    clip_zone_ids: list[str] = [""] * n_clips
+    for i in range(n_clips):
+        if clip_eligible[i]:
+            r = _uf_find(i)
+            area_clip_counts[i] = comp_sizes.get(r, 0)
+            clip_zone_ids[i] = f"zone_{r}"
+
+    zone_summary_parts = [
+        f"{'/'.join(comp_labels.get(r, [f'zone_{r}']))}:{cnt}"
+        for r, cnt in sorted(comp_sizes.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
 
     candidates: list[MapTransition] = []
     candidate_metas: list[dict[str, Any]] = []
     visited_areas: set[str] = set()
 
     def _is_valid_endpoint(i: int) -> bool:
-        if i in teleport_outliers or area_clip_counts[i] < min_area_clips:
-            return False
-        m_obj = media_map.get(edl.clips[i].media_id)
-        if not m_obj or m_obj.lat is None or m_obj.lng is None:
-            return False
-        if features_map and _is_in_flight_media(m_obj, features_map.get(m_obj.media_id)):
-            return False
-        if bounds is not None and not _in_bounds(m_obj.lat, m_obj.lng, bounds):
-            return False
-        if dest_center is not None and _haversine_km(m_obj.lat, m_obj.lng, dest_center[0], dest_center[1]) > max_region_radius_km:
-            return False
-        return True
+        return clip_eligible[i] and area_clip_counts[i] >= min_area_clips
 
-    first_valid_idx = next((i for i in range(len(edl.clips)) if _is_valid_endpoint(i)), None)
+    first_valid_idx = next((i for i in range(n_clips) if _is_valid_endpoint(i)), None)
     if first_valid_idx is None:
+        print(f"[MapTransitions] min_area_clips={min_area_clips} zones=[{', '.join(zone_summary_parts)}] transitions=[]")
         return []
 
-    first_item = media_map.get(edl.clips[first_valid_idx].media_id)
-    first_area = (
-        (first_item.cluster_id if first_item and first_item.cluster_id else None)
-        or sanitize_location_label(edl.clips[first_valid_idx].landmark_label or (first_item.spot_name if first_item else None))
-        or ""
-    )
+    first_area = clip_zone_ids[first_valid_idx]
     if first_area:
         visited_areas.add(first_area)
 
     prev_valid_idx = first_valid_idx
-    for curr_idx in range(first_valid_idx + 1, len(edl.clips)):
+    for curr_idx in range(first_valid_idx + 1, n_clips):
         if not _is_valid_endpoint(curr_idx):
             continue
         c1, c2 = edl.clips[prev_valid_idx], edl.clips[curr_idx]
         m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
         if not m1 or not m2 or m1.lat is None or m1.lng is None or m2.lat is None or m2.lng is None:
             continue
-        from_lbl = sanitize_location_label(c1.landmark_label or m1.spot_name) or ""
-        to_lbl = sanitize_location_label(c2.landmark_label or m2.spot_name) or ""
-        from_area = (m1.cluster_id or from_lbl)
-        to_area = (m2.cluster_id or to_lbl)
-        # Never insert map transition within the exact same area
+        from_lbl = clip_labels[prev_valid_idx]
+        to_lbl = clip_labels[curr_idx]
+        from_area = clip_zone_ids[prev_valid_idx] or (m1.cluster_id or from_lbl)
+        to_area = clip_zone_ids[curr_idx] or (m2.cluster_id or to_lbl)
+        # Never insert map transition within the same connected zone
         if from_area and to_area and from_area == to_area:
             prev_valid_idx = curr_idx
             continue
@@ -481,6 +512,7 @@ def _build_map_transitions(
             effective_cap = min(effective_cap, max(0, ratio_cap))
     if effective_cap is not None:
         if effective_cap <= 0:
+            print(f"[MapTransitions] min_area_clips={min_area_clips} zones=[{', '.join(zone_summary_parts)}] transitions=[] (capped=0)")
             return []
         if len(candidates) > effective_cap:
             candidates.sort(key=lambda t: t.distance_km, reverse=True)
@@ -490,6 +522,15 @@ def _build_map_transitions(
     for t in candidates:
         t.previous_segments = [list(seg) for seg in prior]
         prior.append([t.from_lat, t.from_lng, t.to_lat, t.to_lng])
+    trans_summary_parts = [
+        f"{t.from_label or '?'}->{t.to_label or '?'}({t.distance_km}km@{t.after_clip_index})"
+        for t in candidates
+    ]
+    print(
+        f"[MapTransitions] min_area_clips={min_area_clips} "
+        f"zones=[{', '.join(zone_summary_parts)}] "
+        f"transitions=[{', '.join(trans_summary_parts)}]"
+    )
     return candidates
 
 
