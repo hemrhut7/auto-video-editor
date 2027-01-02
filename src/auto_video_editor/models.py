@@ -70,6 +70,7 @@ class VisionFeatures(BaseModel):
     recommended_start_sec: Optional[float] = None
     recommended_end_sec: Optional[float] = None
     video_highlight_reason: str = ""
+    video_is_static_scenery: bool = False
 
 
 class VideoSegmentRecommendation(BaseModel):
@@ -78,6 +79,7 @@ class VideoSegmentRecommendation(BaseModel):
     start_sec: float = 0.0
     end_sec: float = 3.0
     highlight_reason: str = ""
+    is_static_scenery: bool = False
 
 
 class MusicTrack(BaseModel):
@@ -243,6 +245,7 @@ class PipelineReport(BaseModel):
     deduplicated_candidates: int = 0
     required_min_assets: int = 15
     selected_clip_count: int = 0
+    music_id: str = ""
     music_used: str = "none"
     music_artist: str = ""
     music_license_note: str = ""

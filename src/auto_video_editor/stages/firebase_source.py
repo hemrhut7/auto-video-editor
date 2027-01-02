@@ -460,18 +460,23 @@ def load_highlight_state(db: Any, trip_id: str, exclude_date_key: str = "") -> d
         data = {}
 
     consumed_paths = {str(x) for x in (data.get("consumedStoragePaths") or []) if x}
+    used_music_ids = [str(x).strip() for x in (data.get("usedMusicIds") or []) if str(x).strip()]
     try:
         for doc in col.stream():
             doc_id = str(getattr(doc, "id", "") or "")
-            if not doc_id or doc_id in (HIGHLIGHT_STATE_DOC_ID, TRIP_RECAP_DOC_ID) or (exclude_date_key and doc_id == exclude_date_key):
+            if not doc_id or doc_id == HIGHLIGHT_STATE_DOC_ID or (exclude_date_key and doc_id == exclude_date_key):
                 continue
             doc_data = doc.to_dict() or {}
-            if doc_data.get("kind") == "trip_recap":
+            if doc_data.get("status") != "ready":
+                continue
+            for m_key in ("bgmMusicId", "bgmUsed"):
+                m_val = str(doc_data.get(m_key) or "").strip()
+                if m_val and m_val not in used_music_ids:
+                    used_music_ids.append(m_val)
+            if doc_id == TRIP_RECAP_DOC_ID or doc_data.get("kind") == "trip_recap":
                 continue
             doc_dk = str(doc_data.get("dateKey") or doc_id).strip()
             if exclude_date_key and doc_dk == exclude_date_key:
-                continue
-            if doc_data.get("status") != "ready":
                 continue
             for field in ("usedStoragePaths", "scannedStoragePaths"):
                 for p in (doc_data.get(field) or []):
@@ -487,6 +492,7 @@ def load_highlight_state(db: Any, trip_id: str, exclude_date_key: str = "") -> d
         "tripStorySummary": str(data.get("tripStorySummary") or "").strip()[:MAX_TRIP_STORY_SUMMARY_CHARS],
         "pastTitles": [str(x).strip() for x in (data.get("pastTitles") or []) if str(x).strip()][-MAX_PAST_TITLES:],
         "usedOutroStyles": [str(x).strip() for x in (data.get("usedOutroStyles") or []) if str(x).strip()][-20:],
+        "usedMusicIds": used_music_ids[-20:],
         "lastReadyAtMs": int(data.get("lastReadyAtMs") or 0),
     }
 
@@ -815,6 +821,7 @@ def publish_highlight_result(
         "targetDurationSec": report.target_duration_sec,
         "selectedClipCount": report.selected_clip_count,
         "storyCardsCount": report.story_cards_count,
+        "bgmMusicId": report.music_id,
         "bgmUsed": report.music_used,
         "bgmArtist": report.music_artist,
         "bgmLicenseNote": report.music_license_note,
@@ -856,6 +863,11 @@ def publish_highlight_result(
         used_outro_styles = list(prev_state.get("usedOutroStyles") or [])
         if report.outro_style_used:
             used_outro_styles.append(str(report.outro_style_used).strip())
+        used_music_ids = list(prev_state.get("usedMusicIds") or [])
+        if report.music_id:
+            used_music_ids.append(str(report.music_id).strip())
+        elif report.music_used and report.music_used != "none":
+            used_music_ids.append(str(report.music_used).strip())
         highlights_col.document(HIGHLIGHT_STATE_DOC_ID).set(
             {
                 "consumedStoragePaths": merged_paths,
@@ -864,6 +876,7 @@ def publish_highlight_result(
                 "tripStorySummary": next_summary[:MAX_TRIP_STORY_SUMMARY_CHARS],
                 "pastTitles": past_titles[-MAX_PAST_TITLES:],
                 "usedOutroStyles": used_outro_styles[-20:],
+                "usedMusicIds": used_music_ids[-20:],
                 "lastReadyAtMs": now_ms,
                 "updatedAtMs": now_ms,
             },

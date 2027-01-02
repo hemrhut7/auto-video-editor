@@ -17,6 +17,7 @@ from ..models import MediaItem, PhotoCategory, VisionFeatures
 
 
 DECISION_MODEL = "gemini-decision-2"
+DECISION_FALLBACK_MODEL = "gemini-decision-1"
 DECISION_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DEFAULT_MEMORABLE_THRESHOLD = 0.45
 
@@ -250,7 +251,16 @@ class DecisionCurator:
         self.api_key = api_key
         clean_fallback = str(fallback_api_key or "").strip()
         self.fallback_api_key: Optional[str] = clean_fallback if (clean_fallback and clean_fallback != api_key) else None
-        self._use_fallback = False
+        self._tiers: list[tuple[str, str, str]] = (
+            [
+                (DECISION_MODEL, self.api_key, "free-d2"),
+                (DECISION_FALLBACK_MODEL, self.api_key, "free-d1"),
+                (DECISION_MODEL, self.fallback_api_key, "paid-d2"),
+            ]
+            if self.fallback_api_key
+            else [(DECISION_MODEL, self.api_key, "primary-d2")]
+        )
+        self._tier_idx = 0
         self._fallback_lock = threading.Lock()
         self.memorable_threshold = float(memorable_threshold)
         self.concurrency = max(1, int(concurrency))
@@ -271,19 +281,25 @@ class DecisionCurator:
         except Exception:
             return None
 
-    def _get_active_api_key(self) -> tuple[str, bool]:
+    def _get_active_tier(self) -> tuple[int, str, str, str]:
         with self._fallback_lock:
-            if self._use_fallback and self.fallback_api_key:
-                return self.fallback_api_key, True
-            return self.api_key, False
+            idx = self._tier_idx
+            model, key, label = self._tiers[idx]
+            return idx, model, key, label
 
-    def _activate_fallback(self) -> bool:
-        if not self.fallback_api_key:
-            return False
+    def _advance_tier(self, failed_idx: int) -> bool:
         with self._fallback_lock:
-            if not self._use_fallback:
-                self._use_fallback = True
-                print("[DecisionCurator] Free-tier 429 rate limit hit; switching to paid GEMINI_API_KEY fallback.")
+            if self._tier_idx > failed_idx:
+                return True
+            if self._tier_idx + 1 >= len(self._tiers):
+                return False
+            prev_label = self._tiers[self._tier_idx][2]
+            self._tier_idx += 1
+            next_model, _next_key, next_label = self._tiers[self._tier_idx]
+            print(
+                f"[DecisionCurator] 429 rate limit hit on {prev_label}; "
+                f"falling back to {next_model} ({next_label})."
+            )
             return True
 
     def _send_http_post(self, payload: dict[str, Any], *, api_key: Optional[str] = None) -> tuple[int, Any]:
@@ -319,19 +335,27 @@ class DecisionCurator:
         input_items: list[dict[str, Any]],
         questions: dict[str, Any],
     ) -> Optional[dict[str, Any]]:
-        payload = {
-            "model": DECISION_MODEL,
-            "input": input_items,
-            "questions": questions,
-        }
-        active_key, is_fallback = self._get_active_api_key()
-        status, data = self._send_http_post(payload, api_key=active_key)
-        if status == 429 and not is_fallback and self._activate_fallback():
-            active_key, is_fallback = self._get_active_api_key()
+        status, data = 0, ""
+        active_model, active_key = DECISION_MODEL, self.api_key
+        while True:
+            tier_idx, active_model, active_key, _label = self._get_active_tier()
+            payload = {
+                "model": active_model,
+                "input": input_items,
+                "questions": questions,
+            }
             status, data = self._send_http_post(payload, api_key=active_key)
+            if status == 429 and self._advance_tier(tier_idx):
+                continue
+            break
         if status in (429, 503):
             if self.retry_delay_sec > 0:
                 time.sleep(self.retry_delay_sec)
+            payload = {
+                "model": active_model,
+                "input": input_items,
+                "questions": questions,
+            }
             status, data = self._send_http_post(payload, api_key=active_key)
         if status < 200 or status >= 300 or not isinstance(data, dict):
             print(f"[DecisionCurator] fail-open on status={status}: {str(data)[:160]}")

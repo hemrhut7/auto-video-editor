@@ -1037,6 +1037,7 @@ def run_pipeline(
             menus=menus,
             trip_story_summary=config.trip_story_summary,
             past_titles=config.past_titles,
+            used_music_ids=config.used_music_ids,
         )
 
         # Populate map transitions (>= 10 km between distinct area chapters, capped at <= 15% of total video duration)
@@ -1199,6 +1200,7 @@ def run_pipeline(
             deduplicated_candidates=len(deduped),
             required_min_assets=config.min_assets_30s,
             selected_clip_count=len(edl.clips),
+            music_id=selected_track.music_id if selected_track else "",
             music_used=selected_track.title if selected_track else "none",
             music_artist=selected_track.artist if selected_track else "",
             music_license_note=selected_track.license_note if selected_track else "",

@@ -206,6 +206,7 @@ def main() -> int:
             outro_style=("journey_map_recap" if is_recap else os.environ.get("OUTRO_STYLE", "").strip()),
             outro_duration_sec=6.5 if is_recap else 4.8,
             used_outro_styles=[] if is_recap else list(highlight_state.get("usedOutroStyles") or []),
+            used_music_ids=list(highlight_state.get("usedMusicIds") or []),
             outro_route_points=outro_route_points,
             theme_primary_color=visual_cfg["theme_primary_color"],
             theme_bg_color=visual_cfg["theme_bg_color"],

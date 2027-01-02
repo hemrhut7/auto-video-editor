@@ -104,6 +104,7 @@ class PipelineConfig:
     outro_style: str = ""
     outro_duration_sec: float = 4.8
     used_outro_styles: list[str] = field(default_factory=list)
+    used_music_ids: list[str] = field(default_factory=list)
     outro_route_points: list[dict] = field(default_factory=list)
     past_titles: list[str] = field(default_factory=list)
     theme_primary_color: str = ""

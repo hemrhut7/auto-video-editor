@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
 from abc import ABC, abstractmethod
@@ -30,10 +31,44 @@ from .geo_context import (
     sanitize_location_label,
 )
 from .video_selector import (
+    DEFAULT_STATIC_SCENERY_MAX_SEC,
+    DEFAULT_VIDEO_MAX_SEC,
     clamp_video_segment,
     compute_fallback_video_segment,
     is_retryable_gemini_error,
 )
+
+
+def _filter_and_shuffle_music(
+    music_library: list[MusicTrack],
+    used_music_ids: Optional[list[str]] = None,
+    *,
+    shuffle: bool = True,
+) -> list[MusicTrack]:
+    """Exclude recently used BGM tracks (matching music_id or title) and optionally shuffle order."""
+    if not music_library:
+        return []
+    used_clean = [str(x).strip().lower() for x in (used_music_ids or []) if str(x).strip()]
+    pool = list(music_library)
+    if used_clean:
+        used_set = set(used_clean)
+        fresh = [
+            m for m in pool
+            if m.music_id.strip().lower() not in used_set and m.title.strip().lower() not in used_set
+        ]
+        if len(fresh) >= min(3, len(pool)):
+            pool = fresh
+        else:
+            recent_set = set(used_clean[-3:])
+            recent_fresh = [
+                m for m in pool
+                if m.music_id.strip().lower() not in recent_set and m.title.strip().lower() not in recent_set
+            ]
+            if recent_fresh:
+                pool = recent_fresh
+    if shuffle and len(pool) > 1:
+        random.Random().shuffle(pool)
+    return pool
 
 _ANON_CREDIT_NAMES = {"無名", "匿名", "anonymous", "anon"}
 _IMAGE_MIME_BY_EXT = {
@@ -303,12 +338,14 @@ def _sanitize_edl(
         seen_ids.add(clip.media_id)
         clip.media_type = item.media_type
         if item.media_type == "video":
+            feat_v = features_map.get(item.media_id)
+            max_v_cap = DEFAULT_STATIC_SCENERY_MAX_SEC if (feat_v and feat_v.video_is_static_scenery) else DEFAULT_VIDEO_MAX_SEC
             raw_end = (
                 clip.end_sec
                 if clip.end_sec > clip.start_sec
                 else clip.start_sec + clip.duration_sec
             )
-            start, end = clamp_video_segment(clip.start_sec, raw_end, item.duration_sec)
+            start, end = clamp_video_segment(clip.start_sec, raw_end, item.duration_sec, max_sec=max_v_cap)
             clip.start_sec = start
             clip.end_sec = end
             clip.duration_sec = round(max(0.1, end - start), 3)
@@ -445,6 +482,7 @@ class Director(ABC):
         trip_story_summary: str = "",
         past_titles: Optional[list[str]] = None,
         scenic_ratio_is_recommendation: bool = False,
+        used_music_ids: Optional[list[str]] = None,
     ) -> EditDecisionList:
         raise NotImplementedError
 
@@ -527,6 +565,7 @@ class LocalHeuristicDirector(Director):
         trip_story_summary: str = "",
         past_titles: Optional[list[str]] = None,
         scenic_ratio_is_recommendation: bool = False,
+        used_music_ids: Optional[list[str]] = None,
     ) -> EditDecisionList:
         media_map = {m.media_id: m for m in candidates}
         ranked = sorted(
@@ -562,6 +601,7 @@ class LocalHeuristicDirector(Director):
             start_sec = 0.0
             end_sec = 0.0
             if item.media_type == "video":
+                max_v_cap = DEFAULT_STATIC_SCENERY_MAX_SEC if (feat and feat.video_is_static_scenery) else DEFAULT_VIDEO_MAX_SEC
                 if (
                     feat is not None
                     and feat.recommended_start_sec is not None
@@ -571,9 +611,10 @@ class LocalHeuristicDirector(Director):
                         feat.recommended_start_sec,
                         feat.recommended_end_sec,
                         item.duration_sec,
+                        max_sec=max_v_cap,
                     )
                 else:
-                    start_sec, end_sec = compute_fallback_video_segment(item.duration_sec)
+                    start_sec, end_sec = compute_fallback_video_segment(item.duration_sec, max_sec=max_v_cap)
                 clip_dur = round(max(0.1, end_sec - start_sec), 3)
             else:
                 clip_dur = round(per_clip, 3)
@@ -595,7 +636,8 @@ class LocalHeuristicDirector(Director):
 
         story_cards: list[StoryCard] = []
 
-        music_id = music_library[0].music_id if music_library else "none"
+        music_candidates = _filter_and_shuffle_music(music_library, used_music_ids, shuffle=False)
+        music_id = music_candidates[0].music_id if music_candidates else "none"
         edl = EditDecisionList(
             title=title,
             subtitle=subtitle,
@@ -656,6 +698,7 @@ class GeminiDirector(Director):
         trip_story_summary: str = "",
         past_titles: Optional[list[str]] = None,
         scenic_ratio_is_recommendation: bool = False,
+        used_music_ids: Optional[list[str]] = None,
     ) -> EditDecisionList:
         from google import genai
         from google.genai import types
@@ -703,6 +746,7 @@ class GeminiDirector(Director):
                     "recommended_start_sec": feat.recommended_start_sec,
                     "recommended_end_sec": feat.recommended_end_sec,
                     "video_highlight_reason": feat.video_highlight_reason or None,
+                    "video_is_static_scenery": feat.video_is_static_scenery if item.media_type == "video" else False,
                 }
             )
 
@@ -717,6 +761,7 @@ class GeminiDirector(Director):
             for cl in (geo_clusters or [])
         ]
 
+        music_candidates = _filter_and_shuffle_music(music_library, used_music_ids, shuffle=True)
         music_summaries = [
             {
                 "music_id": m.music_id,
@@ -724,7 +769,7 @@ class GeminiDirector(Director):
                 "category": m.category,
                 "mood_tags": m.mood_tags,
             }
-            for m in music_library
+            for m in music_candidates
         ]
 
         board_quotes_summaries = [
@@ -794,7 +839,7 @@ class GeminiDirector(Director):
 1. 目標總長度：{duration_plan.target_duration_sec} 秒（請讓所有 clips 的 duration_sec 總和盡量等於 {duration_plan.target_duration_sec} 秒）。
 2. 建議選取片段數：介於 {duration_plan.min_clips} 到 {duration_plan.max_clips} 個不重複素材（目標約 {duration_plan.target_clip_count} 個），請嚴格依照素材的拍攝時間（captured_at）先後順序排列，呈現真實旅途回憶動線。
 3. 多樣性原則與地點標籤：優先選擇有微笑人臉、著名地標、任務冠軍作品（award_title）、構圖豐富或帶有故事感的畫面，同一個大地區的素材請集中連貫安排，避免跨城市來回跳動；畫面不顯示任何獎項名稱（award_badge 一律設為 null）。每個片段的 landmark_label 僅可填寫大區域地名或行程表主要景點名（嚴格參考 spot_name 或 location_clusters.place_name），且**必須強制使用台灣繁體中文（嚴禁英文、日文平假名／片假名或簡體中文；若原始資料為英文、日文或簡體中文請自動譯為自然繁體中文地名）**，嚴禁填入具體小店名、餐廳分類詞（如「專賣店」「咖啡廳」「烘焙甜點」）或「早餐時段」等時段名稱。
-4. 短片處理：若選中 type="video" 的素材，請優先採用 recommended_start_sec ～ recommended_end_sec（不設強制最短秒數，可依畫面節奏自然決定，最長不超過 6.0 秒；若為短片則直接採用原片完整區間，不強制延長或循環）。
+4. 短片處理：若選中 type="video" 的素材，請優先採用 recommended_start_sec ～ recommended_end_sec（不設強制最短秒數，可依畫面節奏自然決定；若 video_is_static_scenery=true 代表固定機位靜態風景，長度請控制在 2.0～2.8 秒以內；一般動態／人物互動影片最長不超過 6.0 秒；若為短片則直接採用原片完整區間，不強制延長或循環）。
 5. 音樂匹配：從可選音樂庫中選出最適合這組素材氛圍、留言情緒與旅遊地點的 music_id（請參考 category 與 mood_tags）。
 6. 簡潔日期地名標題：主標題 title 請一律採用「日期＋繁體中文地名清單」格式（例如「2026.12.18-19 香川．滿濃町．琴平町．觀音寺市」），不要加文藝形容詞（如「光影記」「散策」「旅記」）；副標題 subtitle 請只填寫日期（例如「2026.12.18」或「2026.12.18-19」，參考 {subtitle}）。{scenic_instruction}{story_card_instruction}
 9. 旅程記憶壓縮（updated_story_summary）：請結合【前情提要】與本集新發生的亮點（關鍵景點、吃過的餐廳美食、搞笑事件或任務冠軍），輸出更新後的「按日／按集條列式」繁體中文旅程記憶摘要（400～600 字以內，每集約 1～2 句精煉重點，供下一集延續敘事）。{memory_section}

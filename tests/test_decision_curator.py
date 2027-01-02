@@ -208,7 +208,7 @@ def test_decision_curator_recommend_scenic_ratio(tmp_path: Path):
 
 
 def test_decision_curator_429_switches_to_paid_fallback_key():
-    seen_keys: list[str] = []
+    seen_calls: list[tuple[str, str]] = []
 
     curator = DecisionCurator(
         api_key="free-key",
@@ -217,7 +217,8 @@ def test_decision_curator_429_switches_to_paid_fallback_key():
     )
 
     def fake_send(payload, *, api_key=None):
-        seen_keys.append(str(api_key))
+        model = str(payload.get("model") or "")
+        seen_calls.append((model, str(api_key)))
         if api_key == "free-key":
             return 429, "Free tier TPM exceeded"
         return 200, {"answers": {"ratio_balanced": {"noul": 0.9}}}
@@ -226,8 +227,13 @@ def test_decision_curator_429_switches_to_paid_fallback_key():
     r1 = curator._call_decision_api([{"type": "text", "text": "a"}], {"q": {"type": "noul", "question": "ok?"}})
     r2 = curator._call_decision_api([{"type": "text", "text": "b"}], {"q": {"type": "noul", "question": "ok?"}})
     assert r1 is not None and r2 is not None
-    # First call hits 429 on free-key -> immediately retries on paid-key; second call stays on paid-key
-    assert seen_keys == ["free-key", "paid-key", "paid-key"]
+    # First call: free decision-2 (429) -> free decision-1 (429) -> paid decision-2 (200); second call stays on paid decision-2
+    assert seen_calls == [
+        ("gemini-decision-2", "free-key"),
+        ("gemini-decision-1", "free-key"),
+        ("gemini-decision-2", "paid-key"),
+        ("gemini-decision-2", "paid-key"),
+    ]
 
 
 def test_pipeline_strict_junk_filtering_and_defer(tmp_path: Path):
