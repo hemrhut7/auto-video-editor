@@ -10,7 +10,7 @@ from ..config import DEFAULT_GEMINI_FALLBACK_CHAIN
 from ..models import MediaItem, VideoSegmentRecommendation, VisionFeatures
 
 
-DEFAULT_VIDEO_MIN_SEC = 3.0
+DEFAULT_VIDEO_MIN_SEC = 0.5
 DEFAULT_VIDEO_MAX_SEC = 6.0
 DEFAULT_VIDEO_FALLBACK_SEC = 4.5
 _THINKING_LOW_MODELS = ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash")
@@ -149,8 +149,8 @@ class VideoSegmentSelector:
 
     def _select_one(self, item: MediaItem, preview_dir: Path) -> tuple[float, float, str]:
         dur = float(item.duration_sec or 0.0)
-        if dur <= DEFAULT_VIDEO_MIN_SEC:
-            start, end = compute_fallback_video_segment(dur)
+        if dur <= 2.0:
+            start, end = compute_fallback_video_segment(dur, min_sec=dur)
             return start, end, "short_clip_full"
 
         preview_path = self._transcode_preview(item.file_path, preview_dir / f"{item.media_id}_preview.mp4")
@@ -166,7 +166,7 @@ class VideoSegmentSelector:
         prompt = (
             f"你是一位專業旅遊短影音剪輯師。這支原始影片總長為 {dur:.2f} 秒。\n"
             f"請看完完整畫面與聲音後，挑出最適合剪進旅遊精華短片的「單一連續精彩片段」：\n"
-            f"1. 片段長度必須介於 3.0 到 6.0 秒之間（且 start_sec >= 0、end_sec <= {dur:.2f}）。\n"
+            f"1. 片段長度不設強制最短秒數（可依精彩瞬間與節奏自然決定，最長不超過 6.0 秒，且 start_sec >= 0、end_sec <= {dur:.2f}）。\n"
             f"2. 優先選擇有清楚人物笑聲互動、風景展開、招牌動作或美食特寫的穩定區間，避開劇烈晃動、對焦失敗或黑屏。\n"
             f"3. 回傳 JSON：start_sec, end_sec 與簡短繁體中文 highlight_reason（<= 30 字）。"
         )

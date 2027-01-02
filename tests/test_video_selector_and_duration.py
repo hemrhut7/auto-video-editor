@@ -284,6 +284,7 @@ def test_sanitize_edl_and_renderer_no_loop_short_video(tmp_path: Path):
             except Exception:
                 pass
 
-    # Long video clamped within [3.0, 6.0]
-    assert clamp_video_segment(1.0, 2.0, 12.0) == (1.0, 4.0)
+    # Long video allows natural short highlights (>= 0.5s technical floor) and caps at 6.0s
+    assert clamp_video_segment(1.0, 2.0, 12.0) == (1.0, 2.0)
+    assert clamp_video_segment(1.0, 1.2, 12.0) == (1.0, 1.5)
     assert clamp_video_segment(1.0, 9.0, 12.0) == (1.0, 7.0)
