@@ -188,7 +188,7 @@ def main() -> int:
             seconds_per_day=18.0,
             duration_variance_ratio=0.20,
             baseline_assets_per_day=12.0,
-            min_map_area_clips=4,
+            min_map_area_clips=3,
             pace=os.environ.get("PACE", "energetic"),  # type: ignore[arg-type]
             title=title,
             subtitle=subtitle,

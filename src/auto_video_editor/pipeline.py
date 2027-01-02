@@ -362,61 +362,40 @@ def _build_map_transitions(
     candidate_metas: list[dict[str, Any]] = []
     visited_areas: set[str] = set()
 
-    first_valid_idx = next(
-        (
-            i for i in range(len(edl.clips))
-            if i not in teleport_outliers
-            and area_clip_counts[i] >= min_area_clips
-            and not (
-                features_map
-                and media_map.get(edl.clips[i].media_id)
-                and _is_in_flight_media(media_map[edl.clips[i].media_id], features_map.get(edl.clips[i].media_id))
-            )
-            and (
-                dest_center is None
-                or not (
-                    media_map.get(edl.clips[i].media_id)
-                    and media_map.get(edl.clips[i].media_id).lat is not None
-                    and media_map.get(edl.clips[i].media_id).lng is not None
-                )
-                or _haversine_km(
-                    media_map[edl.clips[i].media_id].lat,
-                    media_map[edl.clips[i].media_id].lng,
-                    dest_center[0],
-                    dest_center[1],
-                ) <= max_region_radius_km
-            )
-        ),
-        None,
-    )
-    if first_valid_idx is not None:
-        first_item = media_map.get(edl.clips[first_valid_idx].media_id)
-        first_area = (
-            (first_item.cluster_id if first_item and first_item.cluster_id else None)
-            or sanitize_location_label(edl.clips[first_valid_idx].landmark_label or (first_item.spot_name if first_item else None))
-            or ""
-        )
-        if first_area:
-            visited_areas.add(first_area)
+    def _is_valid_endpoint(i: int) -> bool:
+        if i in teleport_outliers or area_clip_counts[i] < min_area_clips:
+            return False
+        m_obj = media_map.get(edl.clips[i].media_id)
+        if not m_obj or m_obj.lat is None or m_obj.lng is None:
+            return False
+        if features_map and _is_in_flight_media(m_obj, features_map.get(m_obj.media_id)):
+            return False
+        if bounds is not None and not _in_bounds(m_obj.lat, m_obj.lng, bounds):
+            return False
+        if dest_center is not None and _haversine_km(m_obj.lat, m_obj.lng, dest_center[0], dest_center[1]) > max_region_radius_km:
+            return False
+        return True
 
-    for idx in range(len(edl.clips) - 1):
-        if idx in teleport_outliers or (idx + 1) in teleport_outliers:
+    first_valid_idx = next((i for i in range(len(edl.clips)) if _is_valid_endpoint(i)), None)
+    if first_valid_idx is None:
+        return []
+
+    first_item = media_map.get(edl.clips[first_valid_idx].media_id)
+    first_area = (
+        (first_item.cluster_id if first_item and first_item.cluster_id else None)
+        or sanitize_location_label(edl.clips[first_valid_idx].landmark_label or (first_item.spot_name if first_item else None))
+        or ""
+    )
+    if first_area:
+        visited_areas.add(first_area)
+
+    prev_valid_idx = first_valid_idx
+    for curr_idx in range(first_valid_idx + 1, len(edl.clips)):
+        if not _is_valid_endpoint(curr_idx):
             continue
-        if area_clip_counts[idx] < min_area_clips or area_clip_counts[idx + 1] < min_area_clips:
-            continue
-        c1, c2 = edl.clips[idx], edl.clips[idx + 1]
+        c1, c2 = edl.clips[prev_valid_idx], edl.clips[curr_idx]
         m1, m2 = media_map.get(c1.media_id), media_map.get(c2.media_id)
         if not m1 or not m2 or m1.lat is None or m1.lng is None or m2.lat is None or m2.lng is None:
-            continue
-        if features_map:
-            if _is_in_flight_media(m1, features_map.get(m1.media_id)) or _is_in_flight_media(m2, features_map.get(m2.media_id)):
-                continue
-        if bounds is not None and not (_in_bounds(m1.lat, m1.lng, bounds) and _in_bounds(m2.lat, m2.lng, bounds)):
-            continue
-        if dest_center is not None and (
-            _haversine_km(m1.lat, m1.lng, dest_center[0], dest_center[1]) > max_region_radius_km
-            or _haversine_km(m2.lat, m2.lng, dest_center[0], dest_center[1]) > max_region_radius_km
-        ):
             continue
         from_lbl = sanitize_location_label(c1.landmark_label or m1.spot_name) or ""
         to_lbl = sanitize_location_label(c2.landmark_label or m2.spot_name) or ""
@@ -424,10 +403,12 @@ def _build_map_transitions(
         to_area = (m2.cluster_id or to_lbl)
         # Never insert map transition within the exact same area
         if from_area and to_area and from_area == to_area:
+            prev_valid_idx = curr_idx
             continue
 
         dist = _haversine_km(m1.lat, m1.lng, m2.lat, m2.lng)
         if dist < min_distance_km or dist > max_distance_km:
+            prev_valid_idx = curr_idx
             continue
 
         t1 = _clip_ts_sec(m1)
@@ -450,7 +431,7 @@ def _build_map_transitions(
             visited_areas.add(to_area)
         candidates.append(
             MapTransition(
-                after_clip_index=idx + 1,
+                after_clip_index=curr_idx,
                 from_lat=float(m1.lat),
                 from_lng=float(m1.lng),
                 to_lat=float(m2.lat),
@@ -473,6 +454,7 @@ def _build_map_transitions(
                 "is_return_trip": is_return_trip,
             }
         )
+        prev_valid_idx = curr_idx
 
     # Optional AI / custom validator review when return trips exist or explicit validator is provided
     if candidates and (transition_validator_fn is not None or (api_key and any(m["is_return_trip"] for m in candidate_metas))):

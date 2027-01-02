@@ -510,6 +510,42 @@ def test_map_transitions_skip_single_photo_locations(tmp_path: Path):
     assert transitions[0].to_label == "金刀比羅宮"
 
 
+def test_map_transitions_bridge_gpsless_clips_and_default_threshold(tmp_path: Path):
+    from PIL import Image
+    from auto_video_editor.config import PipelineConfig
+    from auto_video_editor.pipeline import _build_map_transitions
+
+    cfg = PipelineConfig(input_dir=tmp_path, output_dir=tmp_path / "out")
+    assert cfg.min_map_area_clips == 3
+
+    pts = [
+        ("栗林公園", 34.3299, 134.0439),    # Takamatsu area (3 clips)
+        ("高松港", 34.3527, 134.0481),
+        ("高松市區", 34.3466, 134.0476),
+        ("", None, None),                    # GPS-less clip in between (e.g. menu/indoor)
+        ("金刀比羅宮", 34.1840, 133.8094),  # Kotohira area (3 clips)
+        ("金刀比羅宮", 34.1850, 133.8167),
+        ("金刀比羅宮", 34.1860, 133.8120),
+    ]
+    media_map = {}
+    clips = []
+    for i, (lbl, lat, lng) in enumerate(pts):
+        p = tmp_path / f"g{i}.jpg"
+        Image.new("RGB", (100, 100)).save(p)
+        mid = f"g{i}"
+        media_map[mid] = MediaItem(
+            media_id=mid, file_path=p, media_type="photo", width=100, height=100, lat=lat, lng=lng, spot_name=lbl or None
+        )
+        clips.append(EDLClip(media_id=mid, duration_sec=2.0, landmark_label=lbl or None))
+
+    edl = EditDecisionList(title="無GPS銜接測試", music_id="none", target_duration_sec=60.0, clips=clips)
+    transitions = _build_map_transitions(edl, media_map, min_area_clips=cfg.min_map_area_clips)
+    assert len(transitions) == 1
+    assert transitions[0].after_clip_index == 4
+    assert transitions[0].from_label == "高松市區"
+    assert transitions[0].to_label == "金刀比羅宮"
+
+
 def test_landmark_badges_merge_consecutive_identical_labels_and_split_on_interlude(tmp_path: Path, monkeypatch):
     from PIL import Image
     from auto_video_editor.models import MapTransition

@@ -80,7 +80,7 @@ class PipelineConfig:
     seconds_per_day: float = 18.0
     duration_variance_ratio: float = 0.20
     baseline_assets_per_day: float = 12.0
-    min_map_area_clips: int = 4
+    min_map_area_clips: int = 3
     pace: PaceType = "energetic"
     title: str = "Travel Highlights"
     subtitle: str = ""
